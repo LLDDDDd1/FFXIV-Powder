@@ -7,7 +7,12 @@
     <RootNamespace>PowderGif</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="..\ClipboardImage.cs;..\Language.cs;..\Sheet.cs;..\Bc7.cs;..\Stage.cs;..\Gallery.cs;..\Frames.cs;..\Cache.cs;..\Package.cs" />
+    <Compile Include="..\GearSound.cs;..\AudioSource.cs;..\ClipboardImage.cs;..\Language.cs;..\Sheet.cs;..\Bc7.cs;..\Stage.cs;..\Gallery.cs;..\Frames.cs;..\Cache.cs;..\Package.cs" />
+    <PackageReference Include="NAudio.Wasapi" Version="2.3.0" />
+    <PackageReference Include="NAudio.WinMM" Version="2.3.0" />
+    <PackageReference Include="NVorbis" Version="1.0.0-rc.2" />
+    <EmbeddedResource Include="..\sound.bin" LogicalName="PowderGif.sound.bin" />
+    <EmbeddedResource Include="..\audio.avfx" LogicalName="PowderGif.audio.avfx" />
     <EmbeddedResource Include="..\gear.zip" LogicalName="PowderGif.gear.zip" />
   </ItemGroup>
 </Project>

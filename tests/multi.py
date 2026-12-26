@@ -11,7 +11,7 @@ def rows(item, first):
         out[-1][k] = I(v) if len(v) == 4 else v
     return out
 
-def main(pmp, wants):
+def main(pmp, wants, sound=False):
     z = zipfile.ZipFile(pmp); files = json.loads(z.read('meta.json'))['DefaultData']['Files']
     root = get(z.read(files['chara/equipment/e0137/vfx/eff/ve0001.avfx'].replace('\\', '/')), 'AVFX')
     lists = {t: every(root, t) for t in ('Schd', 'TmLn', 'Emit', 'Ptcl', 'Tex', 'Modl', 'Bind')}
@@ -21,10 +21,15 @@ def main(pmp, wants):
     order = [k for i, (k, _) in enumerate(blocks(root)) if k in lists]
     assert [k for i, k in enumerate(order) if i == 0 or order[i - 1] != k] == ['Schd', 'TmLn', 'Emit', 'Ptcl', 'Bind', 'Tex', 'Modl'], order
     sch = lists['Schd'][0]; items = every(sch, 'Item')
-    assert len(items) == num(get(sch, 'ItCn')) == len(wants) and all(len(rows(v, 'bEna')) == i + 1 for i, v in enumerate(items)), '调度项'
+    assert len(items) == num(get(sch, 'ItCn')) == len(wants) + int(sound) and all(len(rows(v, 'bEna')) == i + 1 for i, v in enumerate(items)), '调度项'
     started = rows(items[-1], 'bEna'); assert all(r['bEna'] == 1 and r['StTm'] == 0 for r in started)
-    lines = [r['TlNo'] for r in started]; assert len(set(lines)) == len(wants) and 1 not in lines, lines
-    for t in every(sch, 'Trgr'): assert all(r['TlNo'] in (-1, 0, 1) for r in rows(t, 'bEna')), '触发器被改动'
+    lines = [r['TlNo'] for r in started]; assert len(set(lines)) == len(wants) + int(sound) and 1 not in lines, lines
+    triggers = every(sch, 'Trgr')
+    assert len(triggers) == 12
+    for n, t in enumerate(triggers):
+        combined = rows(t, 'bEna')
+        assert combined[:len(started)] == started
+        assert [r['TlNo'] for r in combined[len(started):]] == [1] + [-1] * n, '触发器被改动'
     images = {p: texture(z.read(files[p.rstrip(b'\0').decode()].replace('\\', '/'))) for p in lists['Tex']}
     assert len(images) == len(lists['Tex']) and len(files) >= len(images), '贴图重复'
     seen, planes = set(), []
@@ -57,4 +62,4 @@ def main(pmp, wants):
             assert max(abs(a - b) for a, b in zip(c, want)) <= 3, (line, t, now, c, want)
         print(f'  通过  时间线 {line}：{count} 帧 {len(parts)} 段，每 {end} 游戏帧循环，中心 ({x}, {height}) 米，大小 {size}')
     assert len(seen) == len(lists['Ptcl']) and len(set(planes)) == 1, '所有图应在同一块板上'
-main(sys.argv[1], [[int(a) if i in (0, 6, 7) else float(a) for i, a in enumerate(w.split('*'))] for w in sys.argv[2:]])
+if __name__ == '__main__': main(sys.argv[1], [[int(a) if i in (0, 6, 7) else float(a) for i, a in enumerate(w.split('*'))] for w in sys.argv[2:]])

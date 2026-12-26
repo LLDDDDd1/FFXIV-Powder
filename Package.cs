@@ -4,7 +4,7 @@ using System.Text.Json.Nodes;
 namespace PowderGif;
 
 // 移植自粉末制作器 Package.cs，写出部分拆成 Write，供 PMP 与 Penumbra 目录共用。
-record Settings(string Name,string Author,string Description);
+record Settings(string Name,string Author,string Description, GearSound? Audio = null, bool Loop = false);
 /// 画面里的一张图。X 是画面水平方向的偏移，向右为正；Height 是中心离地高度，单位米。
 record Piece(Sheet Sheet,double Speed,double Size,double Height,double X=0);
 
@@ -79,9 +79,12 @@ static class Package
     }
 
     /// 每张图一条时间线、一个发射器、一个面片模型，各自循环。只有一张图时与单图写法相同。
-    static byte[] Build(byte[] src,List<Part> parts,Func<int,string> path)
+    static byte[] Build(byte[] src,List<Part> parts,Func<int,string> path, Settings settings, string soundPath)
     {
         int total=parts.Sum(p=>p.Used.Length),many=parts.Count;
+        int tracks=many+(settings.Audio==null?0:1);
+        int ticks=settings.Audio==null?0:Math.Max(2,checked((int)Math.Ceiling(settings.Audio.Seconds*30)));
+        if(ticks>32767)throw new InvalidDataException(L.T("音频过长，请先剪辑。","Audio is too long. Trim it first."));
         // 面片始终朝向镜头，用世界坐标的话绕到背后左右会颠倒，所以偏移写进模型，所有图像一块板一样整体转动。
         double anchor=(parts.Min(p=>p.Piece.Height)+parts.Max(p=>p.Piece.Height))/2;
         byte[] Int(int n)=>BitConverter.GetBytes(n);
@@ -97,11 +100,37 @@ static class Package
         }
         byte[] Line(byte[] v,int n)
         {
+            // Only one sound track per scene. Index 1 stays reserved for the original trigger.
+            if(n==many)return Edit(v,("LpEd",_=>Int(settings.Loop?ticks:0)),
+                ("Item",x=>Edit(x,("EdTm",_=>Int(ticks)),("EmNo",_=>Int(n)))));
             byte[] End(byte[] _)=>Int(parts[n].Plan.End);
             return Edit(v,("LpEd",End),("Item",x=>n==0?Edit(x,("EdTm",End)):Edit(x,("EdTm",End),("EmNo",_=>Int(n)))));
         }
         // 模板的 1 号时间线留给原有的触发器，新增的从 2 号开始
-        byte[] Schedule(byte[] v)=>Repeat(Edit(v,("ItCn",_=>Int(many))),"Item",many,(x,n)=>Join(n+1,k=>Edit(x,("TlNo",_=>Int(k==0?0:k+1)))));
+        byte[] Schedule(byte[] v)
+        {
+            byte[] prefix=[];
+            v=Repeat(Edit(v,("ItCn",_=>Int(tracks))),"Item",tracks,(x,n)=>
+                prefix=Join(n+1,k=>Edit(x,("TlNo",_=>Int(k==0?0:k+1)))));
+            // Each Trgr contains all scheduled Item rows, then the original cumulative trigger rows.
+            // Replace only the template's first Item row, preserving all 12 trigger targets.
+            using var result=new MemoryStream();
+            using var writer=new BinaryWriter(result);
+            for(int i=0;i<v.Length;){
+                int length=BitConverter.ToInt32(v,i+4),full=8+((length+3)&~3);
+                if(v.AsSpan(i,4).SequenceEqual("rgrT"u8)){
+                    int first=prefix.Length/tracks;
+                    if(!v.AsSpan(i+8,length).StartsWith(prefix.AsSpan(0,first)))
+                        throw new InvalidDataException(L.T("触发器模板不匹配","Unexpected trigger prefix"));
+                    writer.Write("rgrT"u8);
+                    writer.Write(length+prefix.Length-first);
+                    writer.Write(prefix);
+                    writer.Write(v,i+8+first,full-8-first);
+                }else writer.Write(v,i,full);
+                i+=full;
+            }
+            return result.ToArray();
+        }
         byte[] Board(byte[] v,int n)
         {
             var piece=parts[n].Piece;
@@ -116,10 +145,12 @@ static class Package
         }
         return Edit(src,("AVFX",root=>{
             root=Edit(root,("PrCn",_=>Int(total)),("TxCn",_=>Int(total)));
-            root=Lines(root,many,Line);
-            root=Repeat(root,"Emit",many,(v,n)=>Emitter(v,parts[n]));
+            root=Lines(root,tracks,Line);
+            root=Repeat(root,"Emit",tracks,(v,n)=>n==many?GearSound.Emitter(soundPath,ticks):Emitter(v,parts[n]));
+            if(tracks>1)
+                root=Edit(root,("Schd",Schedule),("EmCn",_=>Int(tracks)),("TlCn",v=>Int(BitConverter.ToInt32(v)+tracks-1)));
             if(many>1){
-                root=Edit(root,("Schd",Schedule),("EmCn",_=>Int(many)),("MdCn",_=>Int(many)),("TlCn",v=>Int(BitConverter.ToInt32(v)+many-1)));
+                root=Edit(root,("MdCn",_=>Int(many)));
                 root=Repeat(root,"Modl",many,Board);
             }
             else if(parts[0].Piece.X!=0)root=Edit(root,("Modl",v=>Board(v,0)));
@@ -198,16 +229,19 @@ static class Package
         meta["Description"]=s.Description;
         meta["Version"]="1.0.0";meta["LastWrite"]=DateTime.UtcNow.ToString("O");
         var files=meta["DefaultData"]!["Files"]!.AsObject();
+        string soundPath=$"sound/vfx/powder_{stamp:N}/track.scd";
+        if(s.Audio!=null)files[soundPath]=$@"effect\{sprite}.scd";
         files[Effect]=$@"effect\{sprite}.avfx";
         for(int n=0;n<textures.Length;n++)files[Tex(n)]=$@"effect\{Texture(n)}.atex";
         void Put(string name,CompressionLevel level,Action<Stream> write){using var o=create(name,level);write(o);}
         foreach(var entry in stub.Entries){
             string name=entry.FullName;
             if(name=="meta.json")continue;
-            if(name.EndsWith(".avfx"))Put($"effect/{sprite}.avfx",CompressionLevel.Optimal,o=>o.Write(Build(Read(stub,name),parts,Tex)));
+            if(name.EndsWith(".avfx"))Put($"effect/{sprite}.avfx",CompressionLevel.Optimal,o=>o.Write(Build(Read(stub,name),parts,Tex,s,soundPath)));
             else Put(name,CompressionLevel.Optimal,o=>{using var input=entry.Open();input.CopyTo(o);});
         }
         for(int n=0;n<textures.Length;n++){var (sheet,part)=textures[n];Put($"effect/{Texture(n)}.atex",CompressionLevel.Fastest,o=>sheet.WriteTexture(o,part));}
+        if(s.Audio!=null)Put($"effect/{sprite}.scd",CompressionLevel.Fastest,o=>o.Write(s.Audio.Bytes));
         Put("meta.json",CompressionLevel.Optimal,o=>o.Write(Encoding.UTF8.GetBytes(meta.ToJsonString())));
     }
     const string Effect="chara/equipment/e0137/vfx/eff/ve0001.avfx";

@@ -7,6 +7,7 @@ namespace PowderGif;
 /// 图库里的一张图与它上次使用的参数，或由几张图摆成的一套画面
 public sealed class GalleryItem
 {
+    public SoundTrack? Audio { get; set; }
     public string Hash { get; set; } = "";
     /// 副本的扩展名，旧记录都是 GIF
     public string Extension { get; set; } = "gif";
@@ -92,8 +93,27 @@ sealed class Gallery(string folder, List<GalleryItem> items)
     public GalleryItem Remember(Stored file, string name, float speed, float size, float height, float brightness = 1) =>
         Remember(name, [new() { Hash = file.Hash, Extension = file.Extension, Bytes = file.Bytes, Speed = speed, Size = size, Height = height, Brightness = brightness }]);
 
+    public string AudioPath(SoundTrack track) => Path.IsPathFullyQualified(track.Source)
+        ? track.Source : Path.Combine(folder, Path.GetFileName(track.Source));
+
+    public SoundTrack StoreAudio(SoundTrack track)
+    {
+        var src = AudioPath(track);
+        using var input = File.OpenRead(src);
+        string key = Convert.ToHexStringLower(SHA256.HashData(input))[..32];
+        string file = "audio_" + key + Path.GetExtension(src).ToLowerInvariant();
+        Directory.CreateDirectory(folder);
+        input.Position = 0;
+        Write(Path.Combine(folder, file), tmp =>
+        {
+            using var output = File.Create(tmp);
+            input.CopyTo(output);
+        });
+        return track with { Source = file };
+    }
+
     /// 记下这次使用的参数并排到最前。单张图按内容合并；多张图的画面按图片和名称合并，改名就另存一套。
-    public GalleryItem Remember(string name, IReadOnlyList<GalleryItem> parts)
+    public GalleryItem Remember(string name, IReadOnlyList<GalleryItem> parts, SoundTrack? audio = null)
     {
         GalleryItem item;
         if (parts.Count == 1) item = parts[0];
@@ -102,21 +122,28 @@ sealed class Gallery(string folder, List<GalleryItem> items)
             var key = System.Text.Encoding.UTF8.GetBytes(name + "\n" + string.Join("\n", parts.Select(p => p.Hash).Order(StringComparer.Ordinal)));
             item = new() { Hash = Convert.ToHexStringLower(SHA256.HashData(key))[..32], Layers = [.. parts] };
         }
+        item.Audio = audio;
         (item.Name, item.LastUsed) = (name, DateTime.Now);
-        items.RemoveAll(i => i.Hash == item.Hash && i.Layers.Count > 0 == item.Layers.Count > 0);
+        items.RemoveAll(i => i.Audio?.Source == audio?.Source && i.Hash == item.Hash && i.Layers.Count > 0 == item.Layers.Count > 0);
         items.Insert(0, item);
         return item;
     }
 
     /// 图库用到的所有图片，不重复
     IEnumerable<GalleryItem> Images() => items.SelectMany(i => i.Parts()).DistinctBy(i => i.Hash);
-    IEnumerable<string> Files() => Images().SelectMany(i => new[] { Source(i), Thumb(i.Hash) });
+    IEnumerable<string> AudioFiles() => items.Select(i => i.Audio).OfType<SoundTrack>()
+        .Where(a => IsCopy(a.Source)).Select(AudioPath).Distinct(StringComparer.OrdinalIgnoreCase);
+    static bool IsCopy(string source) => System.Text.RegularExpressions.Regex.IsMatch(source,
+        @"\Aaudio_[0-9a-f]{32}\.(mp3|wav|flac|aac|m4a|ogg|scd)\z");
+    IEnumerable<string> Files() => Images().SelectMany(i => new[] { Source(i), Thumb(i.Hash) }).Concat(AudioFiles());
     public long Bytes => Images().Sum(i => i.Bytes);
 
     /// 只删除图库里的副本，不动用户原来的文件。其他画面还在用的图保留。返回已删除图片的标识。
     public List<string> Remove(GalleryItem item)
     {
         items.Remove(item);
+        if (item.Audio is { } audio && IsCopy(audio.Source) && !items.Any(i => i.Audio?.Source == audio.Source))
+            Delete(AudioPath(audio));
         var used = Images().Select(i => i.Hash).ToHashSet();
         var gone = item.Parts().DistinctBy(p => p.Hash).Where(p => !used.Contains(p.Hash)).ToList();
         foreach (var part in gone) { Delete(Source(part)); Delete(Thumb(part.Hash)); }

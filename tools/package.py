@@ -10,7 +10,8 @@ asset = release / "PowderGif.zip"
 with zipfile.ZipFile(release / "PowderGif/latest.zip") as src:
     manifest = json.loads(src.read("PowderGif.json"))
     with zipfile.ZipFile(asset, "w", compression=zipfile.ZIP_DEFLATED) as dst:
-        for name in ("PowderGif.dll", "PowderGif.json", "PowderGif.deps.json", "Penumbra.Api.dll"):
+        for name in ("PowderGif.dll", "PowderGif.json", "PowderGif.deps.json", "Penumbra.Api.dll",
+                     "NAudio.Core.dll", "NAudio.Wasapi.dll", "NAudio.WinMM.dll", "NVorbis.dll"):
             dst.writestr(name, src.read(name))
         for name in ("LICENSE", "NOTICE.txt", "icon.png"):
             dst.write(root / name, name)

@@ -22,7 +22,8 @@ public sealed class Scene
     public string Name { get; set; } = "";
     public int Selected { get; set; }
     public List<Spec> Layers { get; set; } = [];
-    public bool Same(Scene? other) => other != null && Name == other.Name && Selected == other.Selected && Layers.SequenceEqual(other.Layers);
+    public SoundTrack? Audio { get; set; }
+    public bool Same(Scene? other) => other != null && Audio == other.Audio && Name == other.Name && Selected == other.Selected && Layers.SequenceEqual(other.Layers);
 }
 
 /// 穿上幽灵套装之前的身体装备

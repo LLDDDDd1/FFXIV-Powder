@@ -1,5 +1,5 @@
 """一次跑完全部离线测试：python tests\\run_all.py [桌面版 exe]
-素材自动生成，结果放在新的临时目录，不改动工程、桌面版和 Penumbra。需要 .NET 10 SDK、Python 3、Pillow、numpy。
+素材自动生成，结果放在新的临时目录，不改动工程、桌面版和 Penumbra。需要 .NET 10 SDK、Python 3、Pillow、numpy、FFmpeg。
 找不到桌面版时跳过与桌面版的比对，并在结尾说明。"""
 import glob, os, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -33,7 +33,7 @@ sizes = [(126, 70), (127, 70), (128, 70), (140, 10), (512, 30), (1000, 40), (193
 G = {s: material(*s) for s in sizes}
 still = at('静态.jpg'); Image.new('RGB', (900, 600)).save(still, quality=95)
 
-first = [('Clipboard', C, '--paste', '{dir}', G[126, 70]), ('Setup', C, '--setup', '{dir}'), ('布局', C, '--stage'), ('边界', C, '--limits', *G.values()), ('格式', py, 'formats.py', C, '{dir}'),
+first = [('Sound', py, 'sound.py', C, '{dir}', G[128, 70], still), ('Clipboard', C, '--paste', '{dir}', G[126, 70]), ('Setup', C, '--setup', '{dir}'), ('布局', C, '--stage'), ('边界', C, '--limits', *G.values()), ('格式', py, 'formats.py', C, '{dir}'),
     ('图库', C, '--gallery', '{dir}', G[126, 70], G[128, 70]), ('缓存', C, '--cache', '{dir}', G[126, 70], G[1000, 40], still),
     ('安装', C, '--install', G[1000, 40], '{dir}', still), ('亮度', C, '--dim', G[126, 70]),
     ('多图导出', C, '--multi', at('多图.pmp'), still + '*1*1.23*2.31*0', G[140, 10] + '*1*0.5*2.6*-1.9', G[1000, 40] + '*3*0.4*0.7*-1.6', G[126, 70] + '*0.5*0.1*-1*6')]

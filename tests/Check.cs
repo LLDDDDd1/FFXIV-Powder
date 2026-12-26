@@ -19,6 +19,28 @@ using System.Text.RegularExpressions;
 using PowderGif;
 
 static void Ok(bool ok, string what) { if (!ok) throw new Exception("失败：" + what); Console.WriteLine("  通过  " + what); }
+if (args[0] == "--preview-check")
+{
+    foreach (var file in args[1..])
+    {
+        using var audioInput = AudioSource.Open(file);
+        var block = new byte[4096];
+        int length = 0, count;
+        while ((count = audioInput.Pcm.Read(block,0,block.Length)) > 0) length += count;
+        Console.WriteLine($"{Path.GetFileName(file)}: {length} PCM bytes");
+        if (length == 0) throw new Exception("silence");
+    }
+    using var preview = new AudioPreview(args[1], new(args[1], "test", 0, false));
+    preview.Playback.WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
+    var loop = new AudioPreview(args[1], new(args[1], "test", 0, true));
+    Thread.Sleep(1500);
+    if (loop.Playback.IsCompleted) throw new Exception("loop stopped");
+    loop.Dispose();
+    try { loop.Playback.WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult(); throw new Exception("Expected cancellation"); }
+    catch (OperationCanceledException) { Console.WriteLine("stop OK"); }
+    return;
+}
+if (args[0] == "--sound") { SoundTests.Run(args[1], args[2], args[3]); return; }
 if (args[0] == "--paste") { PasteTests.Run(args[1], args[2]); return; }
 if (args[0] == "--setup")
 {

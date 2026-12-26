@@ -3,7 +3,7 @@
     "Author": "LLDDDDd1",
     "Name": "粉末",
     "InternalName": "PowderGif",
-    "AssemblyVersion": "1.0.2.0",
+    "AssemblyVersion": "1.1.0.0",
     "Description": "把图片直接导入替换角色模型（VFX的形式），支持 GIF、APNG、PNG 和 JPG。或另存为pmp。\nImport an image to replace your character model with a visual effect (VFX), or save it as a PMP. Supports GIF, APNG, PNG and JPG.",
     "ApplicableVersion": "any",
     "RepoUrl": "https://github.com/LLDDDDd1/FFXIV-Powder",
@@ -21,14 +21,14 @@
     "IconUrl": "https://raw.githubusercontent.com/LLDDDDd1/FFXIV-Powder/main/icon.png",
     "Punchline": "图片与动图特效 / Powder · Image and animation effects",
     "AcceptsFeedback": true,
-    "DownloadLinkInstall": "https://github.com/LLDDDDd1/FFXIV-Powder/releases/download/v1.0.2/PowderGif.zip",
-    "DownloadLinkUpdate": "https://github.com/LLDDDDd1/FFXIV-Powder/releases/download/v1.0.2/PowderGif.zip",
-    "DownloadLinkTesting": "https://github.com/LLDDDDd1/FFXIV-Powder/releases/download/v1.0.2/PowderGif.zip",
-    "TestingAssemblyVersion": "1.0.2.0",
+    "DownloadLinkInstall": "https://github.com/LLDDDDd1/FFXIV-Powder/releases/download/v1.1.0/PowderGif.zip",
+    "DownloadLinkUpdate": "https://github.com/LLDDDDd1/FFXIV-Powder/releases/download/v1.1.0/PowderGif.zip",
+    "DownloadLinkTesting": "https://github.com/LLDDDDd1/FFXIV-Powder/releases/download/v1.1.0/PowderGif.zip",
+    "TestingAssemblyVersion": "1.1.0.0",
     "TestingDalamudApiLevel": 15,
     "IsHide": false,
     "IsTestingExclusive": false,
     "DownloadCount": 0,
-    "LastUpdate": 1798306032
+    "LastUpdate": 1798307504
   }
 ]
