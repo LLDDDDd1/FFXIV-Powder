@@ -494,6 +494,24 @@ sealed class MainWindow : Window, IDisposable
         applyWhenLoaded = true;
     }
 
+    async Task<string> PasteImage()
+    {
+        var stored = await ClipboardImage.Read(gallery, closing.Token);
+        return await Plugin.Framework.RunOnFrameworkThread(() =>
+        {
+            closing.Token.ThrowIfCancellationRequested();
+            var source = gallery.Source(stored.Hash, stored.Extension);
+            var title = L.T("剪切板 ", "Clipboard ") + stored.Hash[..8];
+            var saved = gallery.Items.FirstOrDefault(i => i.Layers.Count == 0 && i.Hash == stored.Hash);
+            if (saved == null)
+                gallery.Remember(stored, title, config.Speed, config.Size, config.Height, config.Brightness);
+            Add([source]);
+            if (layers.Count == 1) name = saved?.Name ?? title;
+            Keep();
+            return L.T("已从剪切板添加图片", "Added image from clipboard.");
+        });
+    }
+
     void DrawSource()
     {
         void Pick(string title, int count, Action<List<string>> use)
@@ -509,6 +527,16 @@ sealed class MainWindow : Window, IDisposable
             if (ImGui.Button(L.T("添加图片", "Add images"))) Pick(L.T("添加图片，可多选", "Add one or more images"), 0, Add);
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled)) ImGui.SetTooltip(L.T($"在同一个画面里再放一张，最多 {Package.MaxPieces} 张。\n图库里的图可以右键「加到当前画面」。", $"Use up to {Package.MaxPieces} images per scene.\nRight-click a gallery item to add it."));
         ImGui.SameLine();
+        bool full = layers.Count >= Package.MaxPieces;
+        var io = ImGui.GetIO();
+        bool paste = ImGui.IsWindowFocused() && !ImGui.IsAnyItemActive() && !io.WantTextInput &&
+                     io.KeyCtrl && !io.KeyAlt && !io.KeyShift && ImGui.IsKeyPressed(ImGuiKey.V, false);
+        using (ImRaii.Disabled(full))
+            if ((ImGui.Button(L.T("从剪切板导入", "Import from clipboard")) || paste) && !full && working == null)
+                working = PasteImage();
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip(full ? L.T("图片数量已达上限", "Image limit reached.") :
+                L.T("Ctrl+V 添加剪切板图片并保存到图库。动图请复制原文件。", "Ctrl+V adds an image and saves it to the gallery. Copy the original file for animation."));
         ImGui.SetNextItemWidth(-ImGui.CalcTextSize(L.T("载入", "Load")).X - ImGui.GetStyle().FramePadding.X * 2 - ImGui.GetStyle().ItemSpacing.X);
         bool enter = ImGui.InputTextWithHint("##path", L.T("也可以粘贴文件路径", "Or paste a file path"), ref path, 1024, ImGuiInputTextFlags.EnterReturnsTrue);
         ImGui.SameLine();

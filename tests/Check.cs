@@ -19,6 +19,7 @@ using System.Text.RegularExpressions;
 using PowderGif;
 
 static void Ok(bool ok, string what) { if (!ok) throw new Exception("失败：" + what); Console.WriteLine("  通过  " + what); }
+if (args[0] == "--paste") { PasteTests.Run(args[1], args[2]); return; }
 if (args[0] == "--setup")
 {
     Ok(L.NeedsSetup("") && L.NeedsSetup(null) && L.NeedsSetup("bad"), "first run");
