@@ -9,5 +9,5 @@ Import the image directly to replace the character model (in VFX format). Suppor
 ## 卫月安装链接 / Dalamud repository
 
 ~~~text
-https://raw.githubusercontent.com/LLDDDDd1/Powder/main/repo.json
+https://raw.githubusercontent.com/LLDDDDd1/FFXIV-Powder/main/repo.json
 ~~~
