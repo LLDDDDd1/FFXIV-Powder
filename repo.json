@@ -1,0 +1,34 @@
+[
+  {
+    "Author": "粉末制作器",
+    "Name": "粉末",
+    "InternalName": "PowderGif",
+    "AssemblyVersion": "1.0.0.0",
+    "Description": "输入 /pgif 打开粉末。将 GIF、APNG、PNG、JPG 应用到幽灵套装，或导出 PMP。\nOpen Powder with /pgif. Apply images to a ghost costume via Penumbra or export a PMP. Optional gear switching requires Glamourer.",
+    "ApplicableVersion": "any",
+    "RepoUrl": "https://github.com/LLDDDDd1/Powder",
+    "Tags": [
+      "powder",
+      "gif",
+      "vfx",
+      "penumbra"
+    ],
+    "DalamudApiLevel": 15,
+    "LoadRequiredState": 0,
+    "LoadSync": false,
+    "CanUnloadAsync": false,
+    "LoadPriority": 0,
+    "IconUrl": "https://raw.githubusercontent.com/LLDDDDd1/Powder/main/icon.png",
+    "Punchline": "图片与动图特效 / Powder · Image and animation effects",
+    "AcceptsFeedback": true,
+    "DownloadLinkInstall": "https://github.com/LLDDDDd1/Powder/releases/download/v1.0.0/PowderGif.zip",
+    "DownloadLinkUpdate": "https://github.com/LLDDDDd1/Powder/releases/download/v1.0.0/PowderGif.zip",
+    "DownloadLinkTesting": "https://github.com/LLDDDDd1/Powder/releases/download/v1.0.0/PowderGif.zip",
+    "TestingAssemblyVersion": "1.0.0.0",
+    "TestingDalamudApiLevel": 15,
+    "IsHide": false,
+    "IsTestingExclusive": false,
+    "DownloadCount": 0,
+    "LastUpdate": 1798303928
+  }
+]

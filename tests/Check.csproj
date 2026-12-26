@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <RootNamespace>PowderGif</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\Language.cs;..\Sheet.cs;..\Bc7.cs;..\Stage.cs;..\Gallery.cs;..\Frames.cs;..\Cache.cs;..\Package.cs" />
+    <EmbeddedResource Include="..\gear.zip" LogicalName="PowderGif.gear.zip" />
+  </ItemGroup>
+</Project>

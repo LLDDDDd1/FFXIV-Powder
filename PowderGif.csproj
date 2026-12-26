@@ -1,0 +1,16 @@
+<Project Sdk="Dalamud.NET.Sdk/15.0.0">
+  <PropertyGroup>
+    <Version>1.0.0</Version>
+    <AssemblyName>PowderGif</AssemblyName>
+    <RootNamespace>PowderGif</RootNamespace>
+    <!-- 只为引用 System.Drawing，运行时由卫月自带 -->
+    <UseWindowsForms>true</UseWindowsForms>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="*.cs" />
+    <EmbeddedResource Include="gear.zip" LogicalName="PowderGif.gear.zip" />
+    <EmbeddedResource Include="figures\*.png" LogicalName="PowderGif.%(Filename).png" />
+    <PackageReference Include="Penumbra.Api" Version="5.15.1" />
+  </ItemGroup>
+</Project>

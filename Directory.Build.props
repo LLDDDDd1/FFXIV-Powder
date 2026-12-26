@@ -1,0 +1,6 @@
+<Project>
+  <!-- 国服卫月路径。用环境变量 DALAMUD_HOME 可覆盖 -->
+  <PropertyGroup Condition="'$(DALAMUD_HOME)' == '' and Exists('$(APPDATA)\XIVLauncherCN\addon\Hooks\dev\Dalamud.dll')">
+    <DALAMUD_HOME>$(APPDATA)\XIVLauncherCN\addon\Hooks\dev</DALAMUD_HOME>
+  </PropertyGroup>
+</Project>

@@ -1,0 +1,16 @@
+{
+  "Author": "粉末制作器",
+  "Name": "粉末",
+  "InternalName": "PowderGif",
+  "Punchline": "图片与动图特效 / Powder · Image and animation effects",
+  "Description": "输入 /pgif 打开粉末。将 GIF、APNG、PNG、JPG 应用到幽灵套装，或导出 PMP。\nOpen Powder with /pgif. Apply images to a ghost costume via Penumbra or export a PMP. Optional gear switching requires Glamourer.",
+  "ApplicableVersion": "any",
+  "Tags": [
+    "powder",
+    "gif",
+    "vfx",
+    "penumbra"
+  ],
+  "RepoUrl": "https://github.com/LLDDDDd1/Powder",
+  "IconUrl": "https://raw.githubusercontent.com/LLDDDDd1/Powder/main/icon.png"
+}

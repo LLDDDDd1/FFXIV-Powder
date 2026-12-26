@@ -1,0 +1,774 @@
+using System.Diagnostics;
+using System.Numerics;
+using Dalamud.Bindings.ImGui;
+using Dalamud.Interface.Colors;
+using Dalamud.Interface.ImGuiFileDialog;
+using Dalamud.Interface.Utility;
+using Dalamud.Interface.Utility.Raii;
+using Dalamud.Interface.Windowing;
+using Lumina.Excel.Sheets;
+namespace PowderGif;
+
+/// 后台任务只产出结果，界面状态全部在 Draw 里更新。
+sealed class MainWindow : Window, IDisposable
+{
+    readonly Config config;
+    readonly Penumbra penumbra;
+    readonly FileDialogManager dialogs = new();
+    readonly CancellationTokenSource closing = new();
+    readonly Stopwatch clock = Stopwatch.StartNew();
+    readonly Lazy<List<(uint Id, string Name)>> suits = new(FindSuits);
+    readonly Glamourer glamourer;
+    readonly Gallery gallery;
+    readonly Cache cache;
+
+    Task<string>? working;
+
+    /// 画面里的图，后面的画在上面
+    readonly List<Layer> layers = [];
+    int selected;
+    /// 画面对应的图库条目，增减图片后不再对应
+    GalleryItem? current;
+    /// 被图库里的画面替换掉的未保存画面
+    (string Name, List<Spec> Layers)? previous;
+    /// 拖动时固定比例，否则图会从鼠标下滑走
+    (Stage Stage, Layer Layer, Vector2 Mouse, float X, float Height)? drag;
+
+    string path, name = "", status = L.T("选择一张图片开始，建议使用透明背景", "Choose an image to begin. Transparent backgrounds work best.");
+    bool failed;
+    /// 从图库双击切换时，载入完成后直接写入
+    bool applyWhenLoaded;
+    /// 预览以外内容的高度，用来让预览填满窗口
+    float footer = 200, options = 300;
+    bool restored;
+    /// 下次检查画面有没有变化的时间
+    long nextSave;
+
+    Layer? Chosen => selected < layers.Count ? layers[selected] : null;
+    bool Loading => layers.Any(l => l.Loading);
+    bool Ready => layers.Count > 0 && layers.All(l => l.Ready);
+
+    public MainWindow(Config config, Penumbra penumbra, Glamourer glamourer, Gallery gallery, Cache cache) : base(L.Title)
+    {
+        this.config = config;
+        this.penumbra = penumbra;
+        this.glamourer = glamourer;
+        this.gallery = gallery;
+        this.cache = cache;
+        pendingFolder = config.Storage;
+        path = config.LastGif;
+        SizeConstraints = new() { MinimumSize = new(460, 600), MaximumSize = new(1200, 1600) };
+        Size = new(520, 860);
+        SizeCondition = Dalamud.Bindings.ImGui.ImGuiCond.FirstUseEver;
+        if (!L.NeedsSetup(config.Language)) InitializeStorage();
+    }
+
+    string pendingFolder;
+    Task<string>? setup;
+
+    void InitializeStorage()
+    {
+        Task.Run(cache.Trim);
+        if (config.Version < 2) working = ImportOld();
+    }
+
+    void LanguagePicker(bool first)
+    {
+        int lang = L.English ? 1 : 0;
+        ImGui.SetNextItemWidth(140 * ImGuiHelpers.GlobalScale);
+        if (!ImGui.Combo("语言 / Language", ref lang, ["简体中文", "English"], 2)) return;
+        bool useDefault = config.Description == L.Description;
+        L.English = lang == 1;
+        WindowName = L.Title;
+        if (first) { failed = false; return; }
+        if (useDefault) config.Description = L.Description;
+        config.Language = L.English ? "en" : "zh";
+        Plugin.Interface.SavePluginConfig(config);
+        Say(L.T("已切换为简体中文", "Switched to English."));
+    }
+
+    void DrawSetup()
+    {
+        ImGui.TextUnformatted("欢迎使用粉末 / Welcome to Powder");
+        ImGui.Separator();
+        if (setup is { } task)
+        {
+            if (!task.IsCompleted) { ImGui.TextWrapped(L.T("正在检查目录…", "Checking storage...")); return; }
+            setup = null;
+            if (task.IsCompletedSuccessfully)
+            {
+                if (config.Description == "幽灵套装 · 图片特效（无音乐）") config.Description = L.Description;
+                config.Language = L.English ? "en" : "zh";
+                Plugin.Interface.SavePluginConfig(config);
+                Say(L.T("选择一张图片开始，建议使用透明背景", "Choose an image to begin. Transparent backgrounds work best."));
+                InitializeStorage();
+                return;
+            }
+            Fail(task.Exception!, L.T("无法使用此目录", "Cannot use this folder"));
+        }
+        LanguagePicker(true);
+        ImGui.Spacing();
+        ImGui.TextWrapped(L.T("选择图库和缓存位置。更换目录会迁移已有图库，并重新生成缓存。", "Choose a folder for images and cache. Changing folders moves your gallery and rebuilds the cache."));
+        ImGui.TextWrapped(pendingFolder.Length == 0 ? Plugin.Interface.GetPluginConfigDirectory() : pendingFolder);
+        if (ImGui.Button(L.T("选择文件夹", "Choose folder")))
+            dialogs.OpenFolderDialog(L.T("选择图库和缓存的位置", "Choose a gallery and cache folder"), (ok, folder) =>
+            {
+                if (ok) { pendingFolder = Storage.Folder(folder); failed = false; }
+            });
+        ImGui.SameLine();
+        if (ImGui.Button(L.T("恢复默认位置", "Use default"))) { pendingFolder = ""; failed = false; }
+        ImGui.Spacing();
+        if (ImGui.Button(L.T("保存并开始", "Save and start"))) setup = MoveStorage(pendingFolder);
+        if (failed) ImGui.TextWrapped(status);
+    }
+
+    // 旧版本装过的 GIF 还在原处的，放进图库
+    async Task<string> ImportOld()
+    {
+        var found = await Task.Run(() => config.Mods.Select(m => m.Source).Distinct(StringComparer.OrdinalIgnoreCase).Where(File.Exists).ToList()
+            .Select(f => { try { return (Path.GetFileNameWithoutExtension(f), File: gallery.Import(f)); } catch (Exception e) { Plugin.Log.Warning(e, L.T("导入图库失败 ", "Gallery import failed: ") + f); return ("", default); } })
+            .Where(f => f.Item1.Length > 0).ToList(), closing.Token);
+        return await Plugin.Framework.RunOnFrameworkThread(() =>
+        {
+            foreach (var (title, file) in found) gallery.Remember(file, title, 1, 1, .94f);
+            config.Version = 3;
+            Plugin.Interface.SavePluginConfig(config);
+            return found.Count > 0 ? L.T($"之前用过的 {found.Count} 张 GIF 已放进图库", $"Imported {found.Count} previous GIFs into the gallery.") : status;
+        });
+    }
+
+    public void Dispose()
+    {
+        Keep();
+        closing.Cancel();
+        foreach (var layer in layers) layer.Dispose();
+    }
+
+    public override void OnClose() { Keep(); Plugin.Interface.SavePluginConfig(config); }
+
+    /// 第一次打开窗口时恢复上次的画面，没有记录就用图库里最近一次的
+    void Reopen()
+    {
+        if (restored) return;
+        restored = true;
+        if (config.Scene is { } scene)
+        {
+            Show(scene.Name, scene.Layers, true);
+            selected = Math.Clamp(scene.Selected, 0, Math.Max(0, layers.Count - 1));
+            current = gallery.Items.FirstOrDefault(i => i.Name == scene.Name && i.Parts().Select(Of).SequenceEqual(scene.Layers));
+        }
+        else if (gallery.Items.Count > 0) Open(gallery.Items[0]);
+    }
+
+    /// 画面有变化就存盘，这样重载插件、登出或游戏意外退出后都能恢复
+    void Keep()
+    {
+        if (!restored) return;
+        var now = new Scene { Name = name, Selected = selected, Layers = layers.ConvertAll(l => l.Spec) };
+        if (now.Same(config.Scene)) return;
+        config.Scene = now;
+        Plugin.Interface.SavePluginConfig(config);
+    }
+
+    void Say(string text, bool error = false) { status = text; failed = error; }
+
+    // 增减或更换图片后，画面不再对应图库里的条目
+    void Changed() { current = null; applyWhenLoaded = false; }
+
+    void Load(Layer layer, bool keep = false) => layer.Load(1024 << config.Quality, gallery, cache, keep, closing.Token);
+
+    static string Tidy(string file) => file.Trim().Trim('"');
+
+    bool Exists(string file)
+    {
+        if (File.Exists(file)) { path = config.LastGif = file; return true; }
+        Say(L.T("找不到文件  ", "File not found: ") + file, true);
+        return false;
+    }
+
+    /// 更换选中的图，位置和参数不变
+    void Replace(string file)
+    {
+        file = Tidy(file);
+        if (Chosen is not { } layer) { Add([file]); return; }
+        if (!Exists(file)) return;
+        if (layers.Count == 1) name = Path.GetFileNameWithoutExtension(file);
+        layer.Source = file;
+        Load(layer);
+        Changed();
+    }
+
+    void Add(IEnumerable<string> files)
+    {
+        foreach (var file in files.Select(Tidy))
+        {
+            if (!Exists(file)) continue;
+            Append(Chosen is { } like ? new(file, 1, like.Size, 0, like.Height, like.Brightness) : new(file, config.Speed, config.Size, 0, config.Height, config.Brightness));
+            if (layers.Count == 1) name = Path.GetFileNameWithoutExtension(file);
+        }
+    }
+
+    /// 加一张图，放在现有图片较空的一侧
+    void Append(Spec spec)
+    {
+        if (layers.Count >= Package.MaxPieces) { Say(L.T($"最多放 {Package.MaxPieces} 张图", $"Use up to {Package.MaxPieces} images."), true); return; }
+        var layer = new Layer(spec);
+        if (layers.Count > 0)
+        {
+            float left = layers.Min(l => l.X - l.Box.Size.X / 2), right = layers.Max(l => l.X + l.Box.Size.X / 2);
+            layer.X = Math.Clamp(right <= -left ? right + spec.Size + .1f : left - spec.Size - .1f, -Far, Far);
+        }
+        layers.Add(layer);
+        selected = layers.Count - 1;
+        Load(layer);
+        Changed();
+    }
+
+    void Remove(Layer layer)
+    {
+        layers.Remove(layer);
+        layer.Dispose();
+        selected = Math.Max(0, Math.Min(selected, layers.Count - 1));
+        Changed();
+    }
+
+    Spec Of(GalleryItem i) => new(gallery.Source(i), i.Speed, i.Size, i.X, i.Height, i.Brightness);
+
+    /// 用图库里的条目换掉整个画面
+    void Open(GalleryItem item)
+    {
+        if (current == null && layers.Count > 1) previous = (name, layers.ConvertAll(l => l.Spec));
+        Show(item.Name, item.Parts().Select(Of), true);
+        current = item;
+    }
+
+    void Show(string title, IEnumerable<Spec> specs, bool keep)
+    {
+        var made = specs.Select(s => new Layer(s)).ToList();
+        foreach (var layer in layers) layer.Dispose();
+        layers.Clear();
+        layers.AddRange(made);
+        (name, selected) = (title, 0);
+        Changed();
+        foreach (var layer in layers) Load(layer, keep);
+    }
+
+    void Poll()
+    {
+        foreach (var layer in layers)
+        {
+            if (!layer.Poll()) continue;
+            clock.Restart();
+            Hint(layer);
+        }
+        if (applyWhenLoaded && !Loading && working == null)
+        {
+            applyWhenLoaded = false;
+            if (Ready) Apply();
+        }
+        if (working is { IsCompleted: true } job)
+        {
+            working = null;
+            if (job.IsCompletedSuccessfully) Say(job.Result);
+            else if (!job.IsCanceled) Fail(job.Exception!, L.T("操作未完成", "Operation failed"));
+        }
+    }
+
+    void Hint(Layer layer)
+    {
+        var text = layer.Hint();
+        if (text.Length > 0 && layers.Count > 1) text = L.T($"图 {layers.IndexOf(layer) + 1}：{text}", $"Image {layers.IndexOf(layer) + 1}: {text}");
+        Say(text.Length > 0 ? text : L.T("在预览里拖动图片可以调整位置，比例与游戏内一致", "Drag an image in the preview to position it at in-game scale."), layer.Error != null);
+    }
+
+    void Fail(AggregateException e, string what)
+    {
+        Plugin.Log.Error(e, what);
+        var shown = e.InnerExceptions[0];
+        Say(what + "  " + (shown is OutOfMemoryException ? L.T("内存不足", "Out of memory") : shown.Message), true);
+    }
+
+    public override void Draw()
+    {
+        if (L.NeedsSetup(config.Language))
+        {
+            dialogs.Draw();
+            DrawSetup();
+            return;
+        }
+        Reopen();
+        Poll();
+        if (Environment.TickCount64 >= nextSave && drag == null)
+        {
+            nextSave = Environment.TickCount64 + 2000;
+            Keep();
+        }
+        dialogs.Draw();
+        using (ImRaii.Disabled(working != null || Loading)) LanguagePicker(false);
+        using (var tabs = ImRaii.TabBar("tabs"))
+        {
+            if (tabs)
+            {
+                using (var tab = ImRaii.TabItem(L.T("动图", "Editor")))
+                    if (tab) using (ImRaii.Disabled(working != null)) DrawEditor();
+                using (var tab = ImRaii.TabItem(L.T($"图库 ({gallery.Items.Count})###gallery", $"Gallery ({gallery.Items.Count})###gallery")))
+                    if (tab) using (ImRaii.Disabled(working != null)) DrawGallery();
+            }
+        }
+        float start = ImGui.GetCursorPosY();
+        ImGui.Separator();
+        DrawActions();
+        DrawWear();
+        using (ImRaii.PushColor(ImGuiCol.Text, ImGuiColors.DalamudRed, failed))
+            ImGui.TextWrapped(Loading ? L.T($"正在生成图集  {layers.Sum(l => l.Loading ? l.Percent : 100) / layers.Count}%", $"Building atlas  {layers.Sum(l => l.Loading ? l.Percent : 100) / layers.Count}%") : working != null ? L.T("正在写入…", "Writing...") : status);
+        using (ImRaii.PushColor(ImGuiCol.Text, ImGuiColors.DalamudGrey))
+            ImGui.TextWrapped(L.T("特效挂在幽灵套装的身体装备（e0137）上，穿上后可见", "Equip a ghost costume (body e0137) to see the effect") + (suits.Value.Count > 0 ? L.T("：", ": ") + string.Join(L.T("、", ", "), suits.Value.Select(i => i.Name)) : L.T("。", ".")));
+        footer = ImGui.GetCursorPosY() - start;
+    }
+
+    // 窗口剩余高度，扣掉底部操作区
+    float Room() => ImGui.GetContentRegionAvail().Y - footer - ImGui.GetStyle().ItemSpacing.Y;
+
+    void DrawEditor()
+    {
+        DrawSource();
+        DrawLayers();
+        float height = Math.Clamp(Room() - options, 180 * ImGuiHelpers.GlobalScale, 520 * ImGuiHelpers.GlobalScale);
+        float start = ImGui.GetCursorPosY() + height;
+        DrawPreview(height);
+        DrawOptions();
+        options = ImGui.GetCursorPosY() - start;
+    }
+
+    void DrawGallery()
+    {
+        float ui = ImGuiHelpers.GlobalScale;
+        using (var child = ImRaii.Child("gallery", new(0, Math.Max(200 * ui, Room() - ImGui.GetTextLineHeightWithSpacing()))))
+        {
+            if (child)
+            {
+                if (gallery.Items.Count == 0) ImGui.TextWrapped(L.T("还没有图片。应用到角色或导出 PMP 后，图片会自动存到这里。", "Images appear here after you apply them or export a PMP."));
+                float side = 104 * ui, gap = ImGui.GetStyle().ItemSpacing.X, line = ImGui.GetTextLineHeight();
+                int columns = Math.Max(1, (int)((ImGui.GetContentRegionAvail().X + gap) / (side + gap)));
+                GalleryItem? removed = null;
+                for (int i = 0; i < gallery.Items.Count; i++)
+                {
+                    var item = gallery.Items[i];
+                    using var id = ImRaii.PushId(item.Hash);
+                    if (i % columns != 0) ImGui.SameLine();
+                    var at = ImGui.GetCursorScreenPos();
+                    bool clicked = ImGui.InvisibleButton("item", new(side, side + line + 4 * ui));
+                    bool hovered = ImGui.IsItemHovered();
+                    var draw = ImGui.GetWindowDrawList();
+                    var parts = item.Parts();
+                    bool open = current == item;
+                    draw.AddRectFilled(at, at + new Vector2(side), hovered ? 0xFF4A433Cu : 0xFF2A2622u, 6);
+                    // 缩略图是正方形，正好对应面片。多张图按摆放的位置画。
+                    var low = new Vector2(parts.Min(p => p.X - p.Size), parts.Min(p => -p.Height - p.Size));
+                    var span = new Vector2(parts.Max(p => p.X + p.Size), parts.Max(p => -p.Height + p.Size)) - low;
+                    float fit = side / Math.Max(.01f, Math.Max(span.X, span.Y));
+                    var corner = at + (new Vector2(side) - span * fit) / 2;
+                    foreach (var p in parts)
+                    {
+                        var from = corner + (new Vector2(p.X - p.Size, -p.Height - p.Size) - low) * fit;
+                        draw.AddImage(Plugin.Textures.GetFromFile(gallery.Thumb(p.Hash)).GetWrapOrEmpty().Handle, from, from + new Vector2(2 * p.Size * fit));
+                    }
+                    if (open) draw.AddRect(at, at + new Vector2(side), 0xFF4FC3FF, 6, ImDrawFlags.None, 2 * ui);
+                    draw.PushClipRect(at + new Vector2(0, side), at + new Vector2(side, side + line + 4 * ui), true);
+                    draw.AddText(at + new Vector2(2 * ui, side + 2 * ui), 0xFFDDDDDD, item.Name);
+                    draw.PopClipRect();
+
+                    if (clicked && !open) Open(item);
+                    if (hovered && ImGui.IsMouseDoubleClicked(ImGuiMouseButton.Left)) Switch(item);
+                    if (hovered) ImGui.SetTooltip((L.English ? $"{item.Name}\n{(parts.Count > 1 ? $"{parts.Count} images" : $"Speed {item.Speed:0.##}   Size {item.Size:0.##}   Height {item.Height:0.##} m   Brightness {item.Brightness:0.##}")}\n{item.LastUsed:yyyy-MM-dd HH:mm}   {parts.DistinctBy(p => p.Hash).Sum(p => p.Bytes) / 1048576d:0.0} MB\nClick to preview, double-click to apply, right-click for options" : $"{item.Name}\n{(parts.Count > 1 ? $"{parts.Count} 张图" : $"速度 {item.Speed:0.##}   大小 {item.Size:0.##}   高度 {item.Height:0.##} 米   亮度 {item.Brightness:0.##}")}\n{item.LastUsed:yyyy-MM-dd HH:mm}   {parts.DistinctBy(p => p.Hash).Sum(p => p.Bytes) / 1048576d:0.0} MB\n单击预览，双击切换到角色，右键更多"));
+                    using var menu = ImRaii.ContextPopupItem("menu");
+                    if (!menu) continue;
+                    if (ImGui.MenuItem(L.T("切换到角色", "Apply to character"))) Switch(item);
+                    if (ImGui.MenuItem(L.T("加到当前画面", "Add to scene"))) foreach (var p in parts) Append(Of(p));
+                    if (ImGui.MenuItem(L.T("从图库移除", "Remove from gallery"))) removed = item;
+                }
+                if (removed != null)
+                {
+                    var gone = gallery.Remove(removed);
+                    if (current == removed) current = null;
+                    Task.Run(() => gone.ForEach(cache.Remove));
+                    Plugin.Interface.SavePluginConfig(config);
+                    Say(L.T("已从图库移除  ", "Removed from gallery: ") + removed.Name + L.T("，原来的文件不受影响", ". Original file kept."));
+                }
+            }
+        }
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextDisabled(L.T($"{gallery.Items.Count} 项   原图 {gallery.Bytes / 1048576d:0.0} MB   切图缓存 {cache.Size / 1048576d:0.0} MB", $"{gallery.Items.Count} items   Images {gallery.Bytes / 1048576d:0.0} MB   Cache {cache.Size / 1048576d:0.0} MB"));
+        ImGui.SameLine();
+        if (ImGui.Button(L.T("存储设置", "Storage"))) ImGui.OpenPopup("storage");
+        if (previous is { } last)
+        {
+            ImGui.SameLine();
+            if (ImGui.Button(L.T("返回之前的画面", "Restore last scene"))) { previous = null; Show(last.Name, last.Layers, false); }
+            if (ImGui.IsItemHovered()) ImGui.SetTooltip(L.T($"刚才摆好的 {last.Layers.Count} 张图还没有保存到图库", $"Your previous scene with {last.Layers.Count} images is unsaved."));
+        }
+        using var popup = ImRaii.Popup("storage");
+        if (popup) DrawStorage();
+    }
+
+    static readonly int[] Limits = [0, 256, 512, 1024, 2048, 5120];
+
+    void DrawStorage()
+    {
+        ImGui.TextUnformatted(L.T("图库和缓存的位置", "Gallery and cache folder"));
+        ImGui.TextDisabled(StorageRoot());
+        using (ImRaii.Disabled(Loading))
+        {
+            if (ImGui.Button(L.T("更改位置", "Change folder")))
+            {
+                dialogs.OpenFolderDialog(L.T("选择图库和缓存的位置", "Choose a gallery and cache folder"), (ok, folder) =>
+                {
+                    if (!ok || working != null) return;
+                    // 单独放一个子目录，不和用户的其他文件混在一起
+                    working = MoveStorage(Storage.Folder(folder));
+                });
+                ImGui.CloseCurrentPopup();
+            }
+            ImGui.SameLine();
+            using (ImRaii.Disabled(config.Storage.Length == 0))
+                if (ImGui.Button(L.T("恢复默认位置", "Use default"))) { working = MoveStorage(""); ImGui.CloseCurrentPopup(); }
+        }
+        ImGui.SameLine();
+        if (ImGui.Button(L.T("打开文件夹", "Open folder")))
+        {
+            if (Directory.Exists(StorageRoot())) Dalamud.Utility.Util.OpenLink(StorageRoot());
+            else Say(L.T("文件夹还没有创建，或所在磁盘没有连接", "Folder missing or drive disconnected."), true);
+        }
+        ImGui.Separator();
+        int chosen = Math.Max(0, Array.IndexOf(Limits, config.CacheLimit));
+        ImGui.SetNextItemWidth(130 * ImGuiHelpers.GlobalScale);
+        if (ImGui.Combo(L.T("切图缓存上限", "Cache limit"), ref chosen, [L.T("不使用", "Off"), "256 MB", "512 MB", "1 GB", "2 GB", "5 GB"], Limits.Length))
+        {
+            long bytes = (config.CacheLimit = Limits[chosen]) * 1048576L;
+            Plugin.Interface.SavePluginConfig(config);
+            Task.Run(() => cache.SetLimit(bytes));
+        }
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip(L.T("超过上限时自动删除最久没用的，下次用到会重新切图", "Older entries are cleared first and rebuilt as needed."));
+        ImGui.SameLine();
+        if (ImGui.Button(L.T("清空缓存", "Clear cache"))) Task.Run(cache.Clear);
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip(L.T("只清切图结果，图库里的图片不受影响", "Keeps all gallery images."));
+    }
+
+    string StorageRoot() => Path.GetDirectoryName(gallery.Folder)!;
+
+    /// 先复制，再切换，最后清理旧位置。中途失败仍用旧位置。
+    async Task<string> MoveStorage(string storage)
+    {
+        var root = storage.Length > 0 ? storage : Plugin.Interface.GetPluginConfigDirectory();
+        if (penumbra.Contains(root)) throw new InvalidOperationException(L.T("不能放在 Penumbra 的模组目录里，会被当成模组。请另选一个文件夹。", "Choose a folder outside the Penumbra mod directory."));
+        await Task.Run(() => Storage.Check(root));
+        if (Path.GetFullPath(root).Equals(StorageRoot(), StringComparison.OrdinalIgnoreCase)) return L.T("已经在使用这个位置", "Already using this location.");
+        var dest = Path.Combine(root, "gallery");
+        await Task.Run(() => gallery.CopyTo(dest));
+        var old = await Plugin.Framework.RunOnFrameworkThread(() =>
+        {
+            var inside = layers.Where(l => gallery.Contains(l.Source)).ToList();
+            var from = gallery.Use(dest);
+            foreach (var layer in inside) layer.Source = Path.Combine(gallery.Folder, Path.GetFileName(layer.Source));
+            if (previous is { } last) previous = (last.Name, last.Layers.ConvertAll(l => string.Equals(Path.GetDirectoryName(l.Source), from, StringComparison.OrdinalIgnoreCase) ? l with { Source = Path.Combine(gallery.Folder, Path.GetFileName(l.Source)) } : l));
+            if (config.Scene != null)
+                config.Scene.Layers = config.Scene.Layers.ConvertAll(l => l with { Source = Storage.Relocate(l.Source, from, dest) });
+            config.LastGif = Storage.Relocate(config.LastGif, from, dest);
+            path = Storage.Relocate(path, from, dest);
+            config.Storage = storage;
+            Plugin.Interface.SavePluginConfig(config);
+            return from;
+        });
+        await Task.Run(() =>
+        {
+            gallery.Leave(old);
+            cache.Move(Path.Combine(root, "cache"));
+        });
+        return L.T("图库和缓存已移到  ", "Moved gallery and cache to ") + root;
+    }
+
+    void Switch(GalleryItem item)
+    {
+        // 双击的第一下已经开始载入，不重复载入
+        if (current != item) Open(item);
+        applyWhenLoaded = true;
+    }
+
+    void DrawSource()
+    {
+        void Pick(string title, int count, Action<List<string>> use)
+        {
+            var folder = Path.GetDirectoryName(config.LastGif);
+            dialogs.OpenFileDialog(title, L.T("图片{.gif,.apng,.png,.jpg,.jpeg,.jfif}", "Images{.gif,.apng,.png,.jpg,.jpeg,.jfif}"), (ok, files) => { if (ok && files.Count > 0) use(files); },
+                count, Directory.Exists(folder) ? folder : null);
+        }
+        if (ImGui.Button(L.T("选择图片", "Choose image"))) Pick(L.T("选择图片", "Choose image"), 1, files => Replace(files[0]));
+        if (layers.Count > 0 && ImGui.IsItemHovered()) ImGui.SetTooltip(L.T("更换选中的图，位置和参数不变", "Replace the selected image and keep its position and settings."));
+        ImGui.SameLine();
+        using (ImRaii.Disabled(layers.Count >= Package.MaxPieces))
+            if (ImGui.Button(L.T("添加图片", "Add images"))) Pick(L.T("添加图片，可多选", "Add one or more images"), 0, Add);
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled)) ImGui.SetTooltip(L.T($"在同一个画面里再放一张，最多 {Package.MaxPieces} 张。\n图库里的图可以右键「加到当前画面」。", $"Use up to {Package.MaxPieces} images per scene.\nRight-click a gallery item to add it."));
+        ImGui.SameLine();
+        ImGui.SetNextItemWidth(-ImGui.CalcTextSize(L.T("载入", "Load")).X - ImGui.GetStyle().FramePadding.X * 2 - ImGui.GetStyle().ItemSpacing.X);
+        bool enter = ImGui.InputTextWithHint("##path", L.T("也可以粘贴文件路径", "Or paste a file path"), ref path, 1024, ImGuiInputTextFlags.EnterReturnsTrue);
+        ImGui.SameLine();
+        if ((ImGui.Button(L.T("载入", "Load")) || enter) && path.Trim().Length > 0) Replace(path);
+    }
+
+    void DrawLayers()
+    {
+        if (layers.Count < 2) return;
+        for (int i = 0; i < layers.Count; i++)
+        {
+            using var id = ImRaii.PushId(i);
+            using (ImRaii.PushColor(ImGuiCol.Button, ImGui.GetColorU32(ImGuiCol.ButtonActive), i == selected))
+                if (ImGui.Button(L.T($"图 {i + 1}", $"#{i + 1}"))) { selected = i; Hint(layers[i]); }
+            if (ImGui.IsItemHovered()) ImGui.SetTooltip(Path.GetFileName(layers[i].Source));
+            ImGui.SameLine();
+        }
+        if (ImGui.Button(L.T("移除", "Remove")) && Chosen is { } layer) Remove(layer);
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip(L.T($"把图 {selected + 1} 从画面里拿掉，不删除文件", $"Remove image {selected + 1} from the scene. The file is kept."));
+    }
+
+    /// 左右和高度的调节范围，米
+    const float Far = 6, Low = -1, High = 6;
+
+    void DrawPreview(float tall)
+    {
+        float ui = ImGuiHelpers.GlobalScale;
+        var area = new Vector2(ImGui.GetContentRegionAvail().X, tall);
+        var corner = ImGui.GetCursorScreenPos();
+        var figure = Figure.All[Math.Clamp(config.Figure, 0, Figure.All.Length - 1)];
+        var stage = drag?.Stage ?? Stage.Fit(area, layers.ConvertAll(l => l.Box), figure);
+
+        ImGui.InvisibleButton("stage", area);
+        var mouse = ImGui.GetMousePos();
+        bool Inside(Layer l) { var p = mouse - corner; var (a, b) = (stage.Min(l.Box), stage.Max(l.Box)); return p.X >= a.X && p.Y >= a.Y && p.X <= b.X && p.Y <= b.Y; }
+        // 重叠时优先选中的，其次是画在上面的
+        var under = Chosen is { } c && Inside(c) ? c : layers.FindLast(Inside);
+        if (ImGui.IsItemActivated() && under != null)
+        {
+            selected = layers.IndexOf(under);
+            drag = (stage, under, mouse, under.X, under.Height);
+        }
+        if (!ImGui.IsItemActive()) drag = null;
+        if (drag is { } d && ImGui.IsMouseDragging(ImGuiMouseButton.Left))
+        {
+            var move = (mouse - d.Mouse) / stage.Scale;
+            d.Layer.X = Math.Clamp(d.X + move.X, -Far, Far);
+            d.Layer.Height = Math.Clamp(d.Height - move.Y, Low, High);
+            if (Math.Abs(d.Layer.X) < 6 * ui / stage.Scale) d.Layer.X = 0; // 靠近正中时吸附
+        }
+        if (drag != null || under != null && ImGui.IsItemHovered()) ImGui.SetMouseCursor(ImGuiMouseCursor.ResizeAll);
+
+        var draw = ImGui.GetWindowDrawList();
+        draw.PushClipRect(corner, corner + area, true);
+        draw.AddRectFilled(corner, corner + area, 0xFF2A2622, 6);
+
+        // 每米一条刻度
+        for (int m = 1; stage.Origin.Y - m * stage.Scale > 0; m++)
+        {
+            float y = corner.Y + stage.Origin.Y - m * stage.Scale;
+            draw.AddLine(new(corner.X, y), new(corner.X + area.X, y), 0x30FFFFFF);
+            draw.AddText(new(corner.X + 4 * ui, y), 0x90FFFFFF, L.T($"{m} 米", $"{m} m"));
+        }
+
+        void Person(uint tint)
+        {
+            var wrap = Plugin.Textures.GetFromManifestResource(typeof(MainWindow).Assembly, $"PowderGif.{figure.File}.png").GetWrapOrEmpty();
+            draw.AddImage(wrap.Handle, corner + stage.FigureMin, corner + stage.FigureMax, Vector2.Zero, Vector2.One, tint);
+        }
+        if (!config.FigureFront || layers.Count == 0) Person(0xFFC8BEB4);
+        foreach (var l in layers)
+        {
+            if (l.Sheet is not { } s || l.Plan is not { } p || l.Textures.Length != s.Parts) continue;
+            int time = (int)(clock.Elapsed.TotalSeconds * 30 % p.End);
+            int frame = p.Keys.Last(k => k.Time <= time).Frame;
+            var r = s.Rect(frame);
+            uint tint = ImGui.ColorConvertFloat4ToU32(new(new Vector3(Math.Min(1, l.Brightness / l.Baked)), 1));
+            // 图集格子是正方形，只取原图占的那部分
+            var middle = new Vector2(r.X + r.Width / 2f, r.Y + r.Height / 2f);
+            var half = new Vector2(s.Width, s.Height) * (s.Inner / 2f / Math.Max(s.Width, s.Height));
+            draw.AddImage(l.Textures[frame / s.PerPart].Handle, corner + stage.Min(l.Box), corner + stage.Max(l.Box), (middle - half) / s.Side, (middle + half) / s.Side, tint);
+        }
+        if (config.FigureFront && layers.Count > 0) Person(0x80FFFFFF);
+
+        // 地面以下在游戏里会被地板挡住
+        float ground = corner.Y + stage.Origin.Y;
+        draw.AddRectFilled(new(corner.X, ground), corner + area, 0xC0141210);
+        draw.AddLine(new(corner.X, ground), new(corner.X + area.X, ground), 0xFF8C8278, 2 * ui);
+        for (int i = 0; i < layers.Count; i++)
+        {
+            var (from, to) = (corner + stage.Min(layers[i].Box), corner + stage.Max(layers[i].Box));
+            draw.AddRect(from, to, i == selected ? 0xFF4FC3FF : 0x60FFFFFF, 0, ImDrawFlags.None, 1.5f * ui);
+            if (layers.Count > 1) draw.AddText(from + new Vector2(4, 2) * ui, i == selected ? 0xFF4FC3FF : 0xB0FFFFFF, $"{i + 1}");
+        }
+        draw.PopClipRect();
+
+        var box = Chosen?.Box;
+        var label = layers.Count > 1 ? L.T($"图 {selected + 1}", $"#{selected + 1}") : L.T("图片", "Image");
+        var unit = L.T("米", "m");
+        ImGui.TextWrapped((box == null ? "" : $"{label}  {box.Size.X:0.00} × {box.Size.Y:0.00} {unit}   ") + $"{figure.Name}  {figure.Height:0.00} {unit}");
+        if (box is { Sunk: > .005f })
+        {
+            ImGui.SameLine();
+            using (ImRaii.PushColor(ImGuiCol.Text, ImGuiColors.DalamudOrange))
+                ImGui.TextUnformatted(L.T($"   底部 {box.Sunk:0.00} 米在地面以下", $"   {box.Sunk:0.00} m below ground"));
+        }
+        ImGui.SetNextItemWidth(130 * ui);
+        int chosen = Array.IndexOf(Figure.All, figure);
+        if (ImGui.Combo(L.T("对比体型", "Body type"), ref chosen, Figure.All.Select(f => f.Name).ToArray(), Figure.All.Length)) config.Figure = chosen;
+        ImGui.SameLine();
+        bool front = config.FigureFront;
+        if (ImGui.Checkbox(L.T("人物显示在前面", "Figure in front"), ref front)) config.FigureFront = front;
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip(L.T("人物轮廓只用来对比大小和位置，游戏里角色本身会隐藏", "This figure shows scale and position. Your character will be hidden in game."));
+        ImGui.TextDisabled(Chosen is { Sheet: { } sheet, Plan: { } plan }
+            ? (L.English ? $"{sheet.Width} × {sheet.Height}   {(sheet.Count == 1 ? "Still" : $"{sheet.Count} frames   {plan.End / 30d / plan.Cycles:0.###} s/loop")}   {(sheet.Parts > 1 ? $"{sheet.Parts} segments × " : "")}{sheet.Side}² atlas   cell {sheet.Inner}²" : $"{sheet.Width} × {sheet.Height}   {(sheet.Count == 1 ? "静态图" : $"{sheet.Count} 帧   {plan.End / 30d / plan.Cycles:0.###} 秒/轮")}   {(sheet.Parts > 1 ? $"{sheet.Parts} 段 × " : "")}{sheet.Side}² 图集   每格 {sheet.Inner}²")
+            : L.T("未载入图片", "No image loaded"));
+        if (layers.Count < 2) return;
+        long memory = layers.Sum(l => l.Memory) >> 20;
+        int segments = layers.Sum(l => l.Sheet?.Parts ?? 0);
+        bool heavy = memory > 256, many = segments > Package.MaxSegments;
+        using (ImRaii.PushColor(ImGuiCol.Text, heavy || many ? ImGuiColors.DalamudOrange : ImGuiColors.DalamudGrey3))
+            ImGui.TextWrapped(L.T($"共 {layers.Count} 张   贴图占显存约 {memory} MB", $"{layers.Count} images   ~{memory} MB VRAM") + (many ? L.T($"   合计 {segments} 段，超过上限 {Package.MaxSegments} 段", $"   {segments} segments exceed the {Package.MaxSegments} limit") : heavy ? L.T("，建议把图集上限调低一档", ". Try lowering the atlas limit.") : ""));
+    }
+
+    void DrawOptions()
+    {
+        const ImGuiSliderFlags clamp = ImGuiSliderFlags.AlwaysClamp;
+        using var width = ImRaii.ItemWidth(-90 * ImGuiHelpers.GlobalScale);
+        ImGui.InputText(L.T("名称", "Name"), ref name, 128);
+        using (ImRaii.Disabled(layers.Count == 0)) DrawParameters(Chosen ?? new(new("", config.Speed, config.Size, 0, config.Height, config.Brightness)), clamp);
+        int quality = config.Quality;
+        if (ImGui.Combo(L.T("图集上限", "Atlas limit"), ref quality, ["1024", "2048", "4096"], 3))
+        {
+            config.Quality = quality;
+            foreach (var l in layers) Load(l);
+        }
+        bool enable = config.Enable;
+        if (ImGui.Checkbox(L.T("写入后自动启用并重绘", "Enable and redraw after applying"), ref enable)) config.Enable = enable;
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip(L.T("在当前角色的 Penumbra 合集里启用", "Enable in your current Penumbra collection."));
+
+        if (!ImGui.CollapsingHeader(L.T("更多", "More"))) return;
+        int priority = config.Priority;
+        if (ImGui.InputInt(L.T("优先级", "Priority"), ref priority)) config.Priority = priority;
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip(L.T("其他模组也改了幽灵套装时，优先级高的生效", "Higher priority wins when other mods affect the same costume."));
+        string author = config.Author, description = config.Description;
+        if (ImGui.InputText(L.T("导出作者", "Author"), ref author, 128)) config.Author = author;
+        if (ImGui.InputTextMultiline(L.T("导出描述", "Description"), ref description, 2048, new(0, 48 * ImGuiHelpers.GlobalScale))) config.Description = description;
+        if (config.Mods.Count > 0)
+        {
+            using (ImRaii.Disabled(!ImGui.GetIO().KeyCtrl))
+                if (ImGui.Button(L.T($"删除旧版本装的 {config.Mods.Count} 个模组", $"Delete {config.Mods.Count} legacy mods"))) working = penumbra.DeleteOld();
+            if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                ImGui.SetTooltip(L.T("现在只用「粉末」一个模组，旧的已自动停用。\n按住 Ctrl 点击，从 Penumbra 和磁盘删除：\n", "Powder uses one mod. Old mods are disabled.\nCtrl-click to remove them from Penumbra and disk:\n") + string.Join("\n", config.Mods.Select(m => m.Directory)));
+        }
+    }
+
+    void DrawParameters(Layer layer, ImGuiSliderFlags clamp)
+    {
+        if (ImGui.SliderFloat(L.T("速度", "Speed"), ref layer.Speed, .25f, 3, "%.2f ×", clamp)) { layer.Replan(); Hint(layer); }
+        ImGui.SliderFloat(L.T("大小", "Size"), ref layer.Size, .1f, 3, "%.2f ×", clamp);
+        ImGui.SliderFloat(L.T("左右", "X offset"), ref layer.X, -Far, Far, "%.2f m", clamp);
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip(L.T("0 在角色正中，向右为正。始终按你看到的画面左右，转动镜头不会颠倒。", "0 centers the image. Positive values move right, even when rotating the camera."));
+        ImGui.SliderFloat(L.T("高度", "Height"), ref layer.Height, Low, High, "%.2f m", clamp);
+        float brightness = layer.Brightness;
+        ImGui.SetNextItemWidth(ImGui.CalcItemWidth() - ImGui.CalcTextSize(L.T("暗处", "Low light")).X - ImGui.GetStyle().FramePadding.X * 2 - ImGui.GetStyle().ItemSpacing.X);
+        if (ImGui.SliderFloat("##brightness", ref brightness, .4f, 1.2f, "%.2f ×", clamp)) layer.Brightness = brightness;
+        bool rebuild = ImGui.IsItemDeactivatedAfterEdit();
+        ImGui.SameLine();
+        if (ImGui.Button(L.T("暗处", "Low light"))) { layer.Brightness = .78f; rebuild = true; }
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip(L.T("夜晚或室内，游戏会把动图提亮约三成，浅色容易发白。\n设为 0.78 可以抵消；白天在室外用 1.00。", "At night or indoors, the game brightens images by about 30%.\nUse 0.78 to compensate or 1.00 in daylight."));
+        ImGui.SameLine();
+        ImGui.TextUnformatted(L.T("亮度", "Brightness"));
+        if (rebuild && layer.Brightness != layer.Baked) Load(layer);
+        if (ImGui.SmallButton(L.T("恢复默认参数", "Reset settings")))
+        {
+            (layer.Speed, layer.Size, layer.X, layer.Height, layer.Brightness) = (1, 1, 0, .94f, 1);
+            if (layer.Baked != 1) Load(layer); else layer.Replan();
+        }
+    }
+
+    void DrawActions()
+    {
+        using var disabled = ImRaii.Disabled(!Ready || working != null || name.Trim().Length == 0);
+        if (ImGui.Button(L.T("应用到角色", "Apply"))) Apply();
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip(L.T("写入 Penumbra 里的「粉末」模组，替换当前的动图", "Replace the current effect in the Powder mod in Penumbra."));
+        ImGui.SameLine();
+        if (ImGui.Button(L.T("导出 PMP…", "Export PMP...")))
+        {
+            var title = string.Concat(name.Trim().Split(Path.GetInvalidFileNameChars()));
+            dialogs.SaveFileDialog(L.T("导出 PMP", "Export PMP"), L.T("Penumbra 模组{.pmp}", "Penumbra mod{.pmp}"), title.Length == 0 ? L.T("动图", "Animation") : title, ".pmp", (ok, dest) =>
+            {
+                if (!ok) return;
+                if (!dest.EndsWith(".pmp", StringComparison.OrdinalIgnoreCase)) dest += ".pmp";
+                Start((p, o) => Task.Run(() => { Package.Save(dest, p, o); return L.T("已保存  ", "Saved: ") + dest; }));
+            }, Path.GetDirectoryName(config.LastGif));
+        }
+    }
+
+    void Apply() => Start((p, o) => penumbra.Apply(p, o, closing.Token));
+
+    void DrawWear()
+    {
+        using (ImRaii.Disabled(working != null))
+            if (ImGui.Button(L.T("穿上幽灵套装", "Wear ghost costume"))) working = glamourer.Wear(suits.Value);
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled)) ImGui.SetTooltip(L.T("通过 Glamourer 临时换上身体装备，不动背包和武具投影", "Temporarily change body gear via Glamourer. Inventory and glamours are untouched."));
+        ImGui.SameLine();
+        using (ImRaii.Disabled(working != null))
+            if (ImGui.Button(L.T("换回原来的装备", "Restore gear"))) working = glamourer.Restore(suits.Value);
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled)) ImGui.SetTooltip(L.T("只换回身体装备，其他外观不变。\n换回穿上幽灵套装之前的样子；没有记录时，换回角色身上实际穿的装备。", "Restore only the previous body slot.\nWithout a saved outfit, use your equipped gear."));
+    }
+
+    void Start(Func<IReadOnlyList<Piece>, Settings, Task<string>> job)
+    {
+        if (!Ready || working != null) return;
+        // 下次打开时第一张图沿用这些参数
+        (config.Speed, config.Size, config.Height, config.Brightness) = (layers[0].Speed, layers[0].Size, layers[0].Height, layers[0].Brightness);
+        Plugin.Interface.SavePluginConfig(config);
+        working = Run([.. layers], name.Trim(), job);
+    }
+
+    async Task<string> Run(List<Layer> used, string title, Func<IReadOnlyList<Piece>, Settings, Task<string>> job)
+    {
+        // 记下此刻的参数，写入期间界面还能继续调。亮度以图集里实际写入的为准。
+        var made = used.ConvertAll(l => (Layer: l, Spec: l.Spec with { Brightness = l.Baked }, Sheet: l.Sheet!, l.Limit));
+        // float 先转 decimal，避免 0.94f 变成 0.93999999761581
+        static double Exact(float x) => (double)(decimal)x;
+        var pieces = made.ConvertAll(m => new Piece(m.Sheet, Exact(m.Spec.Speed), Exact(m.Spec.Size), Exact(m.Spec.Height), Exact(m.Spec.X)));
+        var message = await job(pieces, new(title, config.Author.Trim(), config.Description));
+        try
+        {
+            var stored = await Task.Run(() => made.ConvertAll(m =>
+            {
+                var copy = gallery.Import(m.Spec.Source);
+                cache.Save(copy.Hash, m.Limit, Exact(m.Spec.Brightness), m.Sheet);
+                return new GalleryItem
+                {
+                    Hash = copy.Hash, Extension = copy.Extension, Bytes = copy.Bytes, Name = Path.GetFileNameWithoutExtension(m.Spec.Source),
+                    Speed = m.Spec.Speed, Size = m.Spec.Size, X = m.Spec.X, Height = m.Spec.Height, Brightness = m.Spec.Brightness,
+                };
+            }));
+            await Plugin.Framework.RunOnFrameworkThread(() =>
+            {
+                var item = gallery.Remember(title, stored);
+                // 以后都用图库里的副本，原文件移动也不影响
+                for (int i = 0; i < made.Count; i++)
+                    if (made[i].Layer.Source == made[i].Spec.Source) made[i].Layer.Source = gallery.Source(stored[i]);
+                if (layers.SequenceEqual(used)) current = item;
+                Plugin.Interface.SavePluginConfig(config);
+            });
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            Plugin.Log.Warning(e, L.T("存入图库失败", "Failed to save to gallery"));
+            message += L.T("。没能存入图库：", ". Could not save to gallery: ") + e.Message;
+        }
+        return message;
+    }
+
+    // 模组只写了 e0137 身体装备的变体 1 和 2
+    static List<(uint, string)> FindSuits() => Plugin.Data.GetExcelSheet<Item>()
+        .Where(i => (i.ModelMain & 0xFFFF) == 137 && (i.ModelMain >> 16 & 0xFFFF) is 1 or 2 && i.EquipSlotCategory.ValueNullable?.Body == 1)
+        .Select(i => (i.RowId, i.Name.ToString())).Where(i => i.Item2.Length > 0).ToList();
+}

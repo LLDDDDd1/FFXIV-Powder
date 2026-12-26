@@ -1,0 +1,7 @@
+bin/
+obj/
+.vs/
+*.user
+*.pmp
+__pycache__/
+*.pyc
