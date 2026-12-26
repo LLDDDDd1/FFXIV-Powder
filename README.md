@@ -11,3 +11,9 @@ Import the image directly to replace the character model (in VFX format). Suppor
 ~~~text
 https://raw.githubusercontent.com/LLDDDDd1/FFXIV-Powder/main/repo.json
 ~~~
+
+## 使用示例 / In-game demo
+
+[![粉末游戏内效果 / Powder in action](media/powder-demo.webp)](https://raw.githubusercontent.com/LLDDDDd1/FFXIV-Powder/main/media/powder-demo.mp4)
+
+[原视频 / Original video (MP4, 7.5 s)](https://raw.githubusercontent.com/LLDDDDd1/FFXIV-Powder/main/media/powder-demo.mp4)
