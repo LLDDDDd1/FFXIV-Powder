@@ -141,6 +141,6 @@ sealed class AudioPreview : IDisposable
     {
         if (Interlocked.Exchange(ref disposed, 1) != 0) return;
         stop.Cancel();
-        stop.Dispose();
+        Playback.ContinueWith(t => { _ = t.Exception; stop.Dispose(); });
     }
 }

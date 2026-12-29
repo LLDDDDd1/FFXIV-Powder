@@ -22,7 +22,7 @@ record Timing(int End, List<(int Time,int Frame)> Keys, int Cycles)
     public static Timing Plan(int[] delays,double speed)
     {
         double ticks = delays.Sum(x=>(double)x)*.03/speed;
-        if (ticks>MaxEnd) throw new InvalidDataException($"单轮超过 {MaxEnd/30} 秒，请提高速度或缩短 GIF。");
+        if (ticks>MaxEnd) throw new InvalidDataException(L.T($"单轮超过 {MaxEnd/30} 秒，请提高速度或缩短 GIF。", $"Loop exceeds {MaxEnd/30} s. Increase speed or shorten the animation."));
         int cycles=1;
         // Repeat short cycles to distribute fractional ticks without accumulating drift.
         for(int n=2;n<=10 && n*ticks<=MaxEnd && n*delays.Length<=MaxKeys;n++)
@@ -70,7 +70,7 @@ record Sheet(int Width,int Height,int[] Delays,int Side,int Columns,int Cell,int
         while(side<limit && side/cols<need) side*=2;
         while(split && cols<MaxColumns && side/(cols+1)>=need) cols++; // 小图用不满时减少段数
         int cell=side/cols/4*4,pad=cell>=128?4:2;
-        if(cell<16) throw new InvalidDataException("单帧过小，请提高图集上限或减少帧数。");
+        if(cell<16) throw new InvalidDataException(L.T("单帧过小，请提高图集上限或减少帧数。", "Frame cell too small. Increase the atlas limit or use fewer frames."));
         int inner=cell-2*pad;
         double scale=(double)inner/Math.Max(w,h);
         int dw=Math.Max(1,(int)Math.Round(w*scale)),dh=Math.Max(1,(int)Math.Round(h*scale));

@@ -33,7 +33,7 @@ static class ClipboardImage
         // Explorer file copies keep the original animation and timing.
         if (data.TryGetData<string[]>(DataFormats.FileDrop, false, out var files))
         {
-            var file = files.FirstOrDefault(f => Path.GetExtension(f).ToLowerInvariant() is
+            var file = files.FirstOrDefault(f => File.Exists(f) && Path.GetExtension(f).ToLowerInvariant() is
                 ".gif" or ".apng" or ".png" or ".jpg" or ".jpeg" or ".jfif");
             if (file != null) return gallery.Import(file);
         }

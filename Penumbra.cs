@@ -60,8 +60,8 @@ sealed class Penumbra(Config config)
             if (ec == PenumbraApiEc.ModMissing) ec = addMod.Invoke(mod!.Directory);
             Check(ec, L.T("载入模组", "Load mod"));
             config.Mod = mod;
-            Plugin.Interface.SavePluginConfig(config);
-            return L.T($"已切换到  {title}", $"Switched to {title}") + Activate(mod!.Directory, isNew);
+            try { return L.T($"已切换到  {title}", $"Switched to {title}") + Activate(mod!.Directory, isNew); }
+            finally { Plugin.Interface.SavePluginConfig(config); }
         });
         if (!isNew) await Task.Run(() => Package.Clean(path), ct);
         return message;

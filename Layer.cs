@@ -78,6 +78,8 @@ sealed class Layer : IDisposable
     {
         if (loading is not { IsCompleted: true } done) return false;
         loading = null;
+        cancel?.Dispose();
+        cancel = null;
         if (done.IsCompletedSuccessfully)
         {
             Release(Textures);
@@ -120,9 +122,15 @@ sealed class Layer : IDisposable
 
     void Stop()
     {
-        cancel?.Cancel();
-        loading?.ContinueWith(t => { if (t.IsCompletedSuccessfully) Release(t.Result.Textures); else _ = t.Exception; });
+        var cts = cancel;
+        cancel = null;
+        cts?.Cancel();
+        var task = loading;
         loading = null;
+        if (task != null)
+            task.ContinueWith(t => { if (t.IsCompletedSuccessfully) Release(t.Result.Textures); else _ = t.Exception; cts?.Dispose(); });
+        else
+            cts?.Dispose();
     }
 
     public void Dispose() { Stop(); Clear(); }

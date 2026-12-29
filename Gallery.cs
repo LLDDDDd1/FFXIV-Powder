@@ -101,6 +101,7 @@ sealed class Gallery(string folder, List<GalleryItem> items)
     public SoundTrack StoreAudio(SoundTrack track)
     {
         var src = AudioPath(track);
+        if (IsCopy(track.Source) && File.Exists(src)) return track;
         using var input = File.OpenRead(src);
         string key = Convert.ToHexStringLower(SHA256.HashData(input))[..32];
         string file = "audio_" + key + Path.GetExtension(src).ToLowerInvariant();
@@ -127,7 +128,7 @@ sealed class Gallery(string folder, List<GalleryItem> items)
         item.Target = target ?? Carrier.Ghost;
         item.Audio = audio;
         (item.Name, item.LastUsed) = (name, DateTime.Now);
-        items.RemoveAll(i => (i.Target ?? Carrier.Ghost) == item.Target && i.Audio?.Source == audio?.Source && i.Hash == item.Hash && i.Layers.Count > 0 == item.Layers.Count > 0);
+        items.RemoveAll(i => (i.Target ?? Carrier.Ghost) == item.Target && i.Audio?.Source == audio?.Source && i.Hash == item.Hash && (i.Layers.Count > 0) == (item.Layers.Count > 0));
         items.Insert(0, item);
         return item;
     }

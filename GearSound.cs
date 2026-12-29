@@ -28,7 +28,7 @@ record GearSound(byte[] Bytes,double Seconds)
     }
     // Microsoft ADPCM stereo blocks, 7 predictor pairs and one nibble per channel.
     static readonly int[] A=[256,512,0,192,240,460,392],B=[0,-256,0,64,0,-208,-232];
-    static readonly int[] Adapt=[230,230,230,230,307,409,512,614,768,614,512,409,307,230,230,230,230];
+    static readonly int[] Adapt=[230,230,230,230,307,409,512,614,768,614,512,409,307,230,230,230];
     static GearSound Encode(IWaveProvider pcm, CancellationToken token){
         const int align=1024,samples=align-12;
         using var fmt=new MemoryStream();
@@ -65,7 +65,7 @@ record GearSound(byte[] Bytes,double Seconds)
                     int k=pred[c],f=(A[k]*one[c]+B[k]*two[c])/256;
                     int q=Math.Clamp((int)Math.Round((S(i,c)-f)/(double)delta[c]),-8,7);
                     two[c]=one[c];one[c]=Math.Clamp(f+q*delta[c],-32768,32767);
-                    delta[c]=(int)Math.Max(16,(long)delta[c]*Adapt[q&15]/256);
+                    delta[c]=(int)Math.Clamp((long)delta[c]*Adapt[q&15]/256,16,32767);
                     packed=(packed<<4)|(q&15);
                 }
                 writer.Write((byte)packed);

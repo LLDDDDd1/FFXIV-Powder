@@ -78,7 +78,7 @@ abstract class Frames : IDisposable
             for (int i = 0; i < count; i++)
             {
                 int d = data?.Length >= (i + 1) * 4 ? BitConverter.ToInt32(data, 4 * i) : 10;
-                Delays[i] = d > 0 ? checked(d * 10) : 100;
+                Delays[i] = d is > 0 and <= int.MaxValue / 10 ? d * 10 : 100;
             }
             if (count == 1) Delays = [StillMs];
         }
@@ -116,10 +116,35 @@ abstract class Frames : IDisposable
         Bitmap? saved;
         int next;
 
+        static int ReadU31(ReadOnlySpan<byte> b, int o)
+        {
+            uint v = BinaryPrimitives.ReadUInt32BigEndian(b[o..]);
+            return v <= int.MaxValue ? (int)v : throw new InvalidDataException(L.T("APNG 尺寸无效。", "Invalid APNG dimensions."));
+        }
+
+        // 按规范 acTL 必在首个 IDAT 之前，先流式扫头避免为大静态 PNG 整文件读入内存
+        static bool HasAcTL(string path)
+        {
+            using var stream = File.OpenRead(path);
+            stream.Position = 8;
+            Span<byte> chunk = stackalloc byte[8];
+            while (stream.ReadAtLeast(chunk, 8, false) == 8)
+            {
+                uint size = BinaryPrimitives.ReadUInt32BigEndian(chunk);
+                var type = chunk[4..8];
+                if (type.SequenceEqual("acTL"u8)) return true;
+                if (type.SequenceEqual("IDAT"u8) || type.SequenceEqual("IEND"u8)) return false;
+                long next = stream.Position + (long)size + 4;
+                if (next > stream.Length) return false;
+                stream.Position = next;
+            }
+            return false;
+        }
+
         /// 不是 PNG，或 PNG 里没有动画时返回 null
         public static Apng? Find(string path, ReadOnlySpan<byte> head)
         {
-            if (!head.SequenceEqual(Magic)) return null;
+            if (!head.SequenceEqual(Magic) || !HasAcTL(path)) return null;
             var file = File.ReadAllBytes(path);
             byte[]? header = null;
             var shared = new List<(int, int)>();
@@ -138,9 +163,8 @@ abstract class Frames : IDisposable
                     case "acTL": animated = true; break;
                     case "PLTE" or "tRNS": shared.Add((at, length + 12)); break;
                     case "fcTL" when length == 26 && header != null:
-                        int Read(ReadOnlySpan<byte> b, int o) => checked((int)BinaryPrimitives.ReadUInt32BigEndian(b[o..]));
-                        var box = new Rectangle(Read(body, 12), Read(body, 16), Read(body, 4), Read(body, 8));
-                        if (box.Width == 0 || box.Height == 0 || (long)box.X + box.Width > Read(header, 0) || (long)box.Y + box.Height > Read(header, 4))
+                        var box = new Rectangle(ReadU31(body, 12), ReadU31(body, 16), ReadU31(body, 4), ReadU31(body, 8));
+                        if (box.Width == 0 || box.Height == 0 || (long)box.X + box.Width > ReadU31(header, 0) || (long)box.Y + box.Height > ReadU31(header, 4))
                             throw new InvalidDataException(L.T("APNG 的帧超出画布。", "APNG frame exceeds the canvas."));
                         int num = BinaryPrimitives.ReadUInt16BigEndian(body[20..]), den = BinaryPrimitives.ReadUInt16BigEndian(body[22..]);
                         times.Add(num == 0 ? 100 : num * 1000d / (den == 0 ? 100 : den));
@@ -172,9 +196,10 @@ abstract class Frames : IDisposable
         Apng(byte[] file, byte[] header, List<(int, int)> shared, List<Part> parts, int[] delays)
         {
             (this.file, this.header, this.shared, this.parts, Delays, Extension) = (file, header, shared, parts, delays, "full.png");
-            Width = checked((int)BinaryPrimitives.ReadUInt32BigEndian(header));
-            Height = checked((int)BinaryPrimitives.ReadUInt32BigEndian(header.AsSpan(4)));
-            if (Width == 0 || Height == 0 || (long)Width * Height > 100_000_000) throw new InvalidDataException(L.T("图片尺寸过大，请先缩小。", "Image too large. Resize it first."));
+            Width = ReadU31(header, 0);
+            Height = ReadU31(header, 4);
+            long limit = delays.Length == 1 ? 100_000_000 : 40_000_000;
+            if (Width == 0 || Height == 0 || (long)Width * Height > limit) throw new InvalidDataException(L.T("图片尺寸过大，请先缩小。", "Image too large. Resize it first."));
             canvas = new(Width, Height, PixelFormat.Format32bppPArgb);
             paint = Graphics.FromImage(canvas);
             paint.InterpolationMode = InterpolationMode.NearestNeighbor;
