@@ -14,7 +14,10 @@ public sealed class Installed
 }
 
 /// 重新打开一张图需要的全部信息
-public sealed record Spec(string Source, float Speed, float Size, float X, float Height, float Brightness);
+public sealed record Spec(string Source, float Speed, float Size, float X, float Height, float Brightness)
+{
+    public Placement Spatial { get; init; } = Placement.Default;
+}
 
 /// 正在编辑的画面
 public sealed class Scene
@@ -22,13 +25,15 @@ public sealed class Scene
     public string Name { get; set; } = "";
     public int Selected { get; set; }
     public List<Spec> Layers { get; set; } = [];
+    public Carrier Target { get; set; } = Carrier.Ghost;
     public SoundTrack? Audio { get; set; }
-    public bool Same(Scene? other) => other != null && Audio == other.Audio && Name == other.Name && Selected == other.Selected && Layers.SequenceEqual(other.Layers);
+    public bool Same(Scene? other) => other != null && Target == other.Target && Audio == other.Audio && Name == other.Name && Selected == other.Selected && Layers.SequenceEqual(other.Layers);
 }
 
-/// 穿上幽灵套装之前的身体装备
+/// 使用粉末换装之前的身体装备
 public sealed class Outfit
 {
+    public ulong Worn { get; set; }
     public ulong Item { get; set; }
     public List<byte> Stains { get; set; } = [];
 }
@@ -55,7 +60,7 @@ public sealed class Config : IPluginConfiguration
     public List<GalleryItem> Gallery { get; set; } = [];
     /// 上次的画面，重载插件或重启游戏后恢复。null 表示还没有记录过。
     public Scene? Scene { get; set; }
-    /// 各角色穿上幽灵套装之前的装备
+    /// 各角色使用粉末换装之前的装备
     public Dictionary<ulong, Outfit> Outfits { get; set; } = [];
     /// 图库和缓存的位置，空为插件配置目录
     public string Storage { get; set; } = "";

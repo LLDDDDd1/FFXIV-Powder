@@ -10,7 +10,7 @@ using Lumina.Excel.Sheets;
 namespace PowderGif;
 
 /// 后台任务只产出结果，界面状态全部在 Draw 里更新。
-sealed class MainWindow : Window, IDisposable
+sealed partial class MainWindow : Window, IDisposable
 {
     readonly Config config;
     readonly Penumbra penumbra;
@@ -30,7 +30,7 @@ sealed class MainWindow : Window, IDisposable
     /// 画面对应的图库条目，增减图片后不再对应
     GalleryItem? current;
     /// 被图库里的画面替换掉的未保存画面
-    (string Name, List<Spec> Layers, SoundTrack? Audio)? previous;
+    (string Name, List<Spec> Layers, SoundTrack? Audio, Carrier Target)? previous;
     SoundTrack? audio;
     AudioPreview? preview;
     /// 拖动时固定比例，否则图会从鼠标下滑走
@@ -156,9 +156,9 @@ sealed class MainWindow : Window, IDisposable
         restored = true;
         if (config.Scene is { } scene)
         {
-            Show(scene.Name, scene.Layers, true, scene.Audio);
+            Show(scene.Name, scene.Layers, true, scene.Audio, scene.Target);
             selected = Math.Clamp(scene.Selected, 0, Math.Max(0, layers.Count - 1));
-            current = gallery.Items.FirstOrDefault(i => i.Name == scene.Name && i.Audio == scene.Audio && i.Parts().Select(Of).SequenceEqual(scene.Layers));
+            current = gallery.Items.FirstOrDefault(i => (i.Target ?? Carrier.Ghost) == target && i.Name == scene.Name && i.Audio == scene.Audio && i.Parts().Select(Of).SequenceEqual(scene.Layers));
         }
         else if (gallery.Items.Count > 0) Open(gallery.Items[0]);
     }
@@ -167,7 +167,7 @@ sealed class MainWindow : Window, IDisposable
     void Keep()
     {
         if (!restored) return;
-        var now = new Scene { Audio = audio, Name = name, Selected = selected, Layers = layers.ConvertAll(l => l.Spec) };
+        var now = new Scene { Target = target, Audio = audio, Name = name, Selected = selected, Layers = layers.ConvertAll(l => l.Spec) };
         if (now.Same(config.Scene)) return;
         config.Scene = now;
         Plugin.Interface.SavePluginConfig(config);
@@ -206,7 +206,7 @@ sealed class MainWindow : Window, IDisposable
         foreach (var file in files.Select(Tidy))
         {
             if (!Exists(file)) continue;
-            Append(Chosen is { } like ? new(file, 1, like.Size, 0, like.Height, like.Brightness) : new(file, config.Speed, config.Size, 0, config.Height, config.Brightness));
+            Append(Chosen is { } like ? new(file, 1, like.Size, 0, like.Height, like.Brightness) { Spatial = like.Spatial } : new(file, config.Speed, config.Size, 0, config.Height, config.Brightness));
             if (layers.Count == 1) name = Path.GetFileNameWithoutExtension(file);
         }
     }
@@ -221,6 +221,7 @@ sealed class MainWindow : Window, IDisposable
             float left = layers.Min(l => l.X - l.Box.Size.X / 2), right = layers.Max(l => l.X + l.Box.Size.X / 2);
             layer.X = Math.Clamp(right <= -left ? right + spec.Size + .1f : left - spec.Size - .1f, -Far, Far);
         }
+        frameScene = true;
         layers.Add(layer);
         selected = layers.Count - 1;
         Load(layer);
@@ -229,26 +230,30 @@ sealed class MainWindow : Window, IDisposable
 
     void Remove(Layer layer)
     {
+        (gesture, drag) = (null, null);
         layers.Remove(layer);
         layer.Dispose();
         selected = Math.Max(0, Math.Min(selected, layers.Count - 1));
         Changed();
     }
 
-    Spec Of(GalleryItem i) => new(gallery.Source(i), i.Speed, i.Size, i.X, i.Height, i.Brightness);
+    Spec Of(GalleryItem i) => new(gallery.Source(i), i.Speed, i.Size, i.X, i.Height, i.Brightness) { Spatial = i.Spatial };
 
     /// 用图库里的条目换掉整个画面
     void Open(GalleryItem item)
     {
-        if (current == null && (layers.Count > 1 || audio != null)) previous = (name, layers.ConvertAll(l => l.Spec), audio);
-        Show(item.Name, item.Parts().Select(Of), true, item.Audio);
+        if (current == null && (layers.Count > 1 || audio != null || Chosen?.Spatial.Fixed == true)) previous = (name, layers.ConvertAll(l => l.Spec), audio, target);
+        Show(item.Name, item.Parts().Select(Of), true, item.Audio, item.Target ?? Carrier.Ghost);
         current = item;
     }
 
-    void Show(string title, IEnumerable<Spec> specs, bool keep, SoundTrack? track)
+    void Show(string title, IEnumerable<Spec> specs, bool keep, SoundTrack? track, Carrier carrier)
     {
         StopPreview();
         audio = track;
+        target = carrier;
+        targetGroup = carrier.Pet ? 1 : 0;
+        (frameScene, gesture, drag) = (true, null, null);
         var made = specs.Select(s => new Layer(s)).ToList();
         foreach (var layer in layers) layer.Dispose();
         layers.Clear();
@@ -308,7 +313,7 @@ sealed class MainWindow : Window, IDisposable
         }
         Reopen();
         Poll();
-        if (Environment.TickCount64 >= nextSave && drag == null)
+        if (Environment.TickCount64 >= nextSave && drag == null && gesture == null)
         {
             nextSave = Environment.TickCount64 + 2000;
             Keep();
@@ -321,6 +326,10 @@ sealed class MainWindow : Window, IDisposable
             {
                 using (var tab = ImRaii.TabItem(L.T("动图", "Editor")))
                     if (tab) using (ImRaii.Disabled(working != null)) DrawEditor();
+                using (var tab = ImRaii.TabItem(L.T("3D 摆放###layout", "3D Layout###layout")))
+                    if (tab) using (ImRaii.Disabled(working != null)) DrawSpatial();
+                using (var tab = ImRaii.TabItem(L.T("载体###targets", "Target###targets")))
+                    if (tab) using (ImRaii.Disabled(working != null)) DrawTargets();
                 using (var tab = ImRaii.TabItem(L.T($"图库 ({gallery.Items.Count})###gallery", $"Gallery ({gallery.Items.Count})###gallery")))
                     if (tab) using (ImRaii.Disabled(working != null)) DrawGallery();
             }
@@ -332,7 +341,7 @@ sealed class MainWindow : Window, IDisposable
         using (ImRaii.PushColor(ImGuiCol.Text, ImGuiColors.DalamudRed, failed))
             ImGui.TextWrapped(Loading ? L.T($"正在生成图集  {layers.Sum(l => l.Loading ? l.Percent : 100) / layers.Count}%", $"Building atlas  {layers.Sum(l => l.Loading ? l.Percent : 100) / layers.Count}%") : working != null ? L.T("正在写入…", "Writing...") : status);
         using (ImRaii.PushColor(ImGuiCol.Text, ImGuiColors.DalamudGrey))
-            ImGui.TextWrapped(L.T("特效挂在幽灵套装的身体装备（e0137）上，穿上后可见", "Equip a ghost costume (body e0137) to see the effect") + (suits.Value.Count > 0 ? L.T("：", ": ") + string.Join(L.T("、", ", "), suits.Value.Select(i => i.Name)) : L.T("。", ".")));
+            ImGui.TextWrapped(TargetHint());
         footer = ImGui.GetCursorPosY() - start;
     }
 
@@ -345,7 +354,12 @@ sealed class MainWindow : Window, IDisposable
         DrawLayers();
         float height = Math.Clamp(Room() - options, 180 * ImGuiHelpers.GlobalScale, 520 * ImGuiHelpers.GlobalScale);
         float start = ImGui.GetCursorPosY() + height;
-        DrawPreview(height);
+        if (layers.Any(l => l.Spatial.Fixed))
+        {
+            DrawSpatialCanvas(height);
+            ImGui.TextDisabled(L.T("在「3D 摆放」页调整空间位置和朝向。", "Open 3D Layout to edit position and orientation."));
+        }
+        else DrawPreview(height);
         DrawOptions();
         options = ImGui.GetCursorPosY() - start;
     }
@@ -365,7 +379,7 @@ sealed class MainWindow : Window, IDisposable
                 for (int i = 0; i < gallery.Items.Count; i++)
                 {
                     var item = gallery.Items[i];
-                    using var id = ImRaii.PushId(item.Hash + item.Audio?.Source);
+                    using var id = ImRaii.PushId(i);
                     if (i % columns != 0) ImGui.SameLine();
                     var at = ImGui.GetCursorScreenPos();
                     bool clicked = ImGui.InvisibleButton("item", new(side, side + line + 4 * ui));
@@ -384,6 +398,7 @@ sealed class MainWindow : Window, IDisposable
                         var from = corner + (new Vector2(p.X - p.Size, -p.Height - p.Size) - low) * fit;
                         draw.AddImage(Plugin.Textures.GetFromFile(gallery.Thumb(p.Hash)).GetWrapOrEmpty().Handle, from, from + new Vector2(2 * p.Size * fit));
                     }
+                    if (parts.Any(p => p.Spatial.Fixed)) draw.AddText(at + new Vector2(4, 2) * ui, Highlight, "3D");
                     if (open) draw.AddRect(at, at + new Vector2(side), 0xFF4FC3FF, 6, ImDrawFlags.None, 2 * ui);
                     draw.PushClipRect(at + new Vector2(0, side), at + new Vector2(side, side + line + 4 * ui), true);
                     draw.AddText(at + new Vector2(2 * ui, side + 2 * ui), 0xFFDDDDDD, (item.Audio == null ? "" : "♪ ") + item.Name);
@@ -391,10 +406,10 @@ sealed class MainWindow : Window, IDisposable
 
                     if (clicked && !open) Open(item);
                     if (hovered && ImGui.IsMouseDoubleClicked(ImGuiMouseButton.Left)) Switch(item);
-                    if (hovered) ImGui.SetTooltip((item.Audio == null ? "" : $"♪ {item.Audio.Name}   {item.Audio.Volume:P0}\n") + (L.English ? $"{item.Name}\n{(parts.Count > 1 ? $"{parts.Count} images" : $"Speed {item.Speed:0.##}   Size {item.Size:0.##}   Height {item.Height:0.##} m   Brightness {item.Brightness:0.##}")}\n{item.LastUsed:yyyy-MM-dd HH:mm}   {parts.DistinctBy(p => p.Hash).Sum(p => p.Bytes) / 1048576d:0.0} MB\nClick to preview, double-click to apply, right-click for options" : $"{item.Name}\n{(parts.Count > 1 ? $"{parts.Count} 张图" : $"速度 {item.Speed:0.##}   大小 {item.Size:0.##}   高度 {item.Height:0.##} 米   亮度 {item.Brightness:0.##}")}\n{item.LastUsed:yyyy-MM-dd HH:mm}   {parts.DistinctBy(p => p.Hash).Sum(p => p.Bytes) / 1048576d:0.0} MB\n单击预览，双击切换到角色，右键更多"));
+                    if (hovered) ImGui.SetTooltip((parts.Any(p => p.Spatial.Fixed) ? "3D · " : "") + (item.Target ?? Carrier.Ghost).Label + "\n" + (item.Audio == null ? "" : $"♪ {item.Audio.Name}   {item.Audio.Volume:P0}\n") + (L.English ? $"{item.Name}\n{(parts.Count > 1 ? $"{parts.Count} images" : $"Speed {item.Speed:0.##}   Size {item.Size:0.##}   Height {item.Height:0.##} m   Brightness {item.Brightness:0.##}")}\n{item.LastUsed:yyyy-MM-dd HH:mm}   {parts.DistinctBy(p => p.Hash).Sum(p => p.Bytes) / 1048576d:0.0} MB\nClick to preview, double-click to apply, right-click for options" : $"{item.Name}\n{(parts.Count > 1 ? $"{parts.Count} 张图" : $"速度 {item.Speed:0.##}   大小 {item.Size:0.##}   高度 {item.Height:0.##} 米   亮度 {item.Brightness:0.##}")}\n{item.LastUsed:yyyy-MM-dd HH:mm}   {parts.DistinctBy(p => p.Hash).Sum(p => p.Bytes) / 1048576d:0.0} MB\n单击预览，双击应用到载体，右键更多"));
                     using var menu = ImRaii.ContextPopupItem("menu");
                     if (!menu) continue;
-                    if (ImGui.MenuItem(L.T("切换到角色", "Apply to character"))) Switch(item);
+                    if (ImGui.MenuItem(L.T("应用到载体", "Apply to target"))) Switch(item);
                     if (ImGui.MenuItem(L.T("加到当前画面", "Add to scene"))) foreach (var p in parts) Append(Of(p));
                     if (ImGui.MenuItem(L.T("从图库移除", "Remove from gallery"))) removed = item;
                 }
@@ -417,7 +432,7 @@ sealed class MainWindow : Window, IDisposable
         if (previous is { } last)
         {
             ImGui.SameLine();
-            if (ImGui.Button(L.T("返回之前的画面", "Restore last scene"))) { previous = null; Show(last.Name, last.Layers, false, last.Audio); }
+            if (ImGui.Button(L.T("返回之前的画面", "Restore last scene"))) { previous = null; Show(last.Name, last.Layers, false, last.Audio, last.Target); }
             if (ImGui.IsItemHovered()) ImGui.SetTooltip(L.T($"刚才摆好的 {last.Layers.Count} 张图还没有保存到图库", $"Your previous scene with {last.Layers.Count} images is unsaved."));
         }
         using var popup = ImRaii.Popup("storage");
@@ -484,7 +499,7 @@ sealed class MainWindow : Window, IDisposable
             var inside = layers.Where(l => gallery.Contains(l.Source)).ToList();
             var from = gallery.Use(dest);
             foreach (var layer in inside) layer.Source = Path.Combine(gallery.Folder, Path.GetFileName(layer.Source));
-            if (previous is { } last) previous = (last.Name, last.Layers.ConvertAll(l => l with { Source = Storage.Relocate(l.Source, from, dest) }), last.Audio);
+            if (previous is { } last) previous = (last.Name, last.Layers.ConvertAll(l => l with { Source = Storage.Relocate(l.Source, from, dest) }), last.Audio, last.Target);
             if (config.Scene != null)
                 config.Scene.Layers = config.Scene.Layers.ConvertAll(l => l with { Source = Storage.Relocate(l.Source, from, dest) });
             config.LastGif = Storage.Relocate(config.LastGif, from, dest);
@@ -516,9 +531,9 @@ sealed class MainWindow : Window, IDisposable
             closing.Token.ThrowIfCancellationRequested();
             var source = gallery.Source(stored.Hash, stored.Extension);
             var title = L.T("剪切板 ", "Clipboard ") + stored.Hash[..8];
-            var saved = gallery.Items.FirstOrDefault(i => i.Audio == null && i.Layers.Count == 0 && i.Hash == stored.Hash);
+            var saved = gallery.Items.FirstOrDefault(i => (i.Target ?? Carrier.Ghost) == target && i.Audio == null && i.Layers.Count == 0 && i.Hash == stored.Hash);
             if (saved == null)
-                gallery.Remember(stored, title, config.Speed, config.Size, config.Height, config.Brightness);
+                gallery.Remember(stored, title, config.Speed, config.Size, config.Height, config.Brightness, target);
             Add([source]);
             if (layers.Count == 1) name = saved?.Name ?? title;
             Keep();
@@ -566,7 +581,7 @@ sealed class MainWindow : Window, IDisposable
             using (ImRaii.PushColor(ImGuiCol.Button, ImGui.GetColorU32(ImGuiCol.ButtonActive), i == selected))
                 if (ImGui.Button(L.T($"图 {i + 1}", $"#{i + 1}"))) { selected = i; Hint(layers[i]); }
             if (ImGui.IsItemHovered()) ImGui.SetTooltip(Path.GetFileName(layers[i].Source));
-            ImGui.SameLine();
+            if (ImGui.GetCursorScreenPos().X + ImGui.GetContentRegionAvail().X - ImGui.GetItemRectMax().X > 85 * ImGuiHelpers.GlobalScale) ImGui.SameLine();
         }
         if (ImGui.Button(L.T("移除", "Remove")) && Chosen is { } layer) Remove(layer);
         if (ImGui.IsItemHovered()) ImGui.SetTooltip(L.T($"把图 {selected + 1} 从画面里拿掉，不删除文件", $"Remove image {selected + 1} from the scene. The file is kept."));
@@ -623,15 +638,8 @@ sealed class MainWindow : Window, IDisposable
         if (!config.FigureFront || layers.Count == 0) Person(0xFFC8BEB4);
         foreach (var l in layers)
         {
-            if (l.Sheet is not { } s || l.Plan is not { } p || l.Textures.Length != s.Parts) continue;
-            int time = (int)(clock.Elapsed.TotalSeconds * 30 % p.End);
-            int frame = p.Keys.Last(k => k.Time <= time).Frame;
-            var r = s.Rect(frame);
-            uint tint = ImGui.ColorConvertFloat4ToU32(new(new Vector3(Math.Min(1, l.Brightness / l.Baked)), 1));
-            // 图集格子是正方形，只取原图占的那部分
-            var middle = new Vector2(r.X + r.Width / 2f, r.Y + r.Height / 2f);
-            var half = new Vector2(s.Width, s.Height) * (s.Inner / 2f / Math.Max(s.Width, s.Height));
-            draw.AddImage(l.Textures[frame / s.PerPart].Handle, corner + stage.Min(l.Box), corner + stage.Max(l.Box), (middle - half) / s.Side, (middle + half) / s.Side, tint);
+            if (CurrentFrame(l) is { } f)
+                draw.AddImage(f.Handle, corner + stage.Min(l.Box), corner + stage.Max(l.Box), f.Min, f.Max, f.Tint);
         }
         if (config.FigureFront && layers.Count > 0) Person(0x80FFFFFF);
 
@@ -663,7 +671,7 @@ sealed class MainWindow : Window, IDisposable
         ImGui.SameLine();
         bool front = config.FigureFront;
         if (ImGui.Checkbox(L.T("人物显示在前面", "Figure in front"), ref front)) config.FigureFront = front;
-        if (ImGui.IsItemHovered()) ImGui.SetTooltip(L.T("人物轮廓只用来对比大小和位置，游戏里角色本身会隐藏", "This figure shows scale and position. Your character will be hidden in game."));
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip(L.T("人物轮廓只用来对比大小和位置。实际显示由载体设置决定。", "Reference for scale and position. Visibility depends on the selected target."));
         ImGui.TextDisabled(Chosen is { Sheet: { } sheet, Plan: { } plan }
             ? (L.English ? $"{sheet.Width} × {sheet.Height}   {(sheet.Count == 1 ? "Still" : $"{sheet.Count} frames   {plan.End / 30d / plan.Cycles:0.###} s/loop")}   {(sheet.Parts > 1 ? $"{sheet.Parts} segments × " : "")}{sheet.Side}² atlas   cell {sheet.Inner}²" : $"{sheet.Width} × {sheet.Height}   {(sheet.Count == 1 ? "静态图" : $"{sheet.Count} 帧   {plan.End / 30d / plan.Cycles:0.###} 秒/轮")}   {(sheet.Parts > 1 ? $"{sheet.Parts} 段 × " : "")}{sheet.Side}² 图集   每格 {sheet.Inner}²")
             : L.T("未载入图片", "No image loaded"));
@@ -695,10 +703,8 @@ sealed class MainWindow : Window, IDisposable
         if (!ImGui.CollapsingHeader(L.T("更多", "More"))) return;
         int priority = config.Priority;
         if (ImGui.InputInt(L.T("优先级", "Priority"), ref priority)) config.Priority = priority;
-        if (ImGui.IsItemHovered()) ImGui.SetTooltip(L.T("其他模组也改了幽灵套装时，优先级高的生效", "Higher priority wins when other mods affect the same costume."));
-        string author = config.Author, description = config.Description;
-        if (audio != null && description == L.Description)
-            description = L.T("幽灵套装 · 图片特效与音频", "Ghost costume · Image effect with audio");
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip(L.T("其他模组也改了同一载体时，优先级高的生效", "Higher priority wins when other mods affect the same target."));
+        string author = config.Author, description = DefaultDescription();
         if (ImGui.InputText(L.T("导出作者", "Author"), ref author, 128)) config.Author = author;
         if (ImGui.InputTextMultiline(L.T("导出描述", "Description"), ref description, 2048, new(0, 48 * ImGuiHelpers.GlobalScale))) config.Description = description;
         if (config.Mods.Count > 0)
@@ -712,10 +718,11 @@ sealed class MainWindow : Window, IDisposable
 
     void DrawParameters(Layer layer, ImGuiSliderFlags clamp)
     {
+        DrawFacing(layer);
         if (ImGui.SliderFloat(L.T("速度", "Speed"), ref layer.Speed, .25f, 3, "%.2f ×", clamp)) { layer.Replan(); Hint(layer); }
         ImGui.SliderFloat(L.T("大小", "Size"), ref layer.Size, .1f, 3, "%.2f ×", clamp);
         ImGui.SliderFloat(L.T("左右", "X offset"), ref layer.X, -Far, Far, "%.2f m", clamp);
-        if (ImGui.IsItemHovered()) ImGui.SetTooltip(L.T("0 在角色正中，向右为正。始终按你看到的画面左右，转动镜头不会颠倒。", "0 centers the image. Positive values move right, even when rotating the camera."));
+        if (!layer.Spatial.Fixed && ImGui.IsItemHovered()) ImGui.SetTooltip(L.T("0 在角色正中，向右为正。始终按你看到的画面左右，转动镜头不会颠倒。", "0 centers the image. Positive values move right, even when rotating the camera."));
         ImGui.SliderFloat(L.T("高度", "Height"), ref layer.Height, Low, High, "%.2f m", clamp);
         float brightness = layer.Brightness;
         ImGui.SetNextItemWidth(ImGui.CalcItemWidth() - ImGui.CalcTextSize(L.T("暗处", "Low light")).X - ImGui.GetStyle().FramePadding.X * 2 - ImGui.GetStyle().ItemSpacing.X);
@@ -730,6 +737,7 @@ sealed class MainWindow : Window, IDisposable
         if (ImGui.SmallButton(L.T("恢复默认参数", "Reset settings")))
         {
             (layer.Speed, layer.Size, layer.X, layer.Height, layer.Brightness) = (1, 1, 0, .94f, 1);
+            layer.Spatial = Placement.Default;
             if (layer.Baked != 1) Load(layer); else layer.Replan();
         }
     }
@@ -791,7 +799,7 @@ sealed class MainWindow : Window, IDisposable
     void DrawActions()
     {
         using var disabled = ImRaii.Disabled(!Ready || working != null || name.Trim().Length == 0);
-        if (ImGui.Button(L.T("应用到角色", "Apply"))) Apply();
+        if (ImGui.Button(target.Pet ? L.T("应用到宠物", "Apply to minion") : L.T("应用到角色", "Apply"))) Apply();
         if (ImGui.IsItemHovered()) ImGui.SetTooltip(L.T("写入 Penumbra 里的「粉末」模组，替换当前的动图", "Replace the current effect in the Powder mod in Penumbra."));
         ImGui.SameLine();
         if (ImGui.Button(L.T("导出 PMP…", "Export PMP...")))
@@ -810,13 +818,19 @@ sealed class MainWindow : Window, IDisposable
 
     void DrawWear()
     {
-        using (ImRaii.Disabled(working != null))
-            if (ImGui.Button(L.T("穿上幽灵套装", "Wear ghost costume"))) working = glamourer.Wear(suits.Value);
-        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled)) ImGui.SetTooltip(L.T("通过 Glamourer 临时换上身体装备，不动背包和武具投影", "Temporarily change body gear via Glamourer. Inventory and glamours are untouched."));
-        ImGui.SameLine();
+        if (!target.Pet)
+        {
+            bool ghost = target.Kind == CarrierKind.Ghost;
+            using (ImRaii.Disabled(working != null))
+                if (ImGui.Button(ghost ? L.T("穿上幽灵套装", "Wear ghost costume") : L.T("穿上所选服装", "Wear outfit")))
+                    working = glamourer.Wear(ghost ? suits.Value : [(target.Id, target.Name)]);
+            if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled)) ImGui.SetTooltip(L.T("通过 Glamourer 临时换上身体装备，不动背包和武具投影", "Temporarily change body gear via Glamourer. Inventory and glamours are untouched."));
+            ImGui.SameLine();
+        }
+        else if (!config.Outfits.ContainsKey(Plugin.Player.ContentId)) return;
         using (ImRaii.Disabled(working != null))
             if (ImGui.Button(L.T("换回原来的装备", "Restore gear"))) working = glamourer.Restore(suits.Value);
-        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled)) ImGui.SetTooltip(L.T("只换回身体装备，其他外观不变。\n换回穿上幽灵套装之前的样子；没有记录时，换回角色身上实际穿的装备。", "Restore only the previous body slot.\nWithout a saved outfit, use your equipped gear."));
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled)) ImGui.SetTooltip(L.T("只换回身体装备，其他外观不变。\n换回使用粉末换装之前的样子；没有记录时，换回角色身上实际穿的装备。", "Restore only the previous body slot.\nWithout a saved outfit, use your equipped gear."));
     }
 
     void Start(Func<IReadOnlyList<Piece>, Settings, Task<string>> job)
@@ -835,15 +849,15 @@ sealed class MainWindow : Window, IDisposable
         var made = used.ConvertAll(l => (Layer: l, Spec: l.Spec with { Brightness = l.Baked }, Sheet: l.Sheet!, l.Limit));
         // float 先转 decimal，避免 0.94f 变成 0.93999999761581
         static double Exact(float x) => (double)(decimal)x;
-        var pieces = made.ConvertAll(m => new Piece(m.Sheet, Exact(m.Spec.Speed), Exact(m.Spec.Size), Exact(m.Spec.Height), Exact(m.Spec.X)));
+        var pieces = made.ConvertAll(m => new Piece(m.Sheet, Exact(m.Spec.Speed), Exact(m.Spec.Size), Exact(m.Spec.Height), Exact(m.Spec.X), m.Spec.Spatial));
+        var selectedTarget = target;
         var track = audio;
-        var description = config.Description;
-        if (track != null && description == L.Description)
-            description = L.T("幽灵套装 · 图片特效与音频", "Ghost costume · Image effect with audio");
+        var description = DefaultDescription();
+        var plan = await ResolveTarget(selectedTarget);
         var sound = track == null ? null : await Task.Run(() =>
             GearSound.Load(gallery.AudioPath(track), track.Volume, closing.Token), closing.Token);
         closing.Token.ThrowIfCancellationRequested();
-        var message = await job(pieces, new(title, config.Author.Trim(), description, sound, track?.Loop ?? false));
+        var message = await job(pieces, new(title, config.Author.Trim(), description, sound, track?.Loop ?? false, plan));
         try
         {
             var savedAudio = track == null ? null : await Task.Run(() => gallery.StoreAudio(track));
@@ -854,12 +868,12 @@ sealed class MainWindow : Window, IDisposable
                 return new GalleryItem
                 {
                     Hash = copy.Hash, Extension = copy.Extension, Bytes = copy.Bytes, Name = Path.GetFileNameWithoutExtension(m.Spec.Source),
-                    Speed = m.Spec.Speed, Size = m.Spec.Size, X = m.Spec.X, Height = m.Spec.Height, Brightness = m.Spec.Brightness,
+                    Speed = m.Spec.Speed, Size = m.Spec.Size, X = m.Spec.X, Height = m.Spec.Height, Brightness = m.Spec.Brightness, Spatial = m.Spec.Spatial,
                 };
             }));
             await Plugin.Framework.RunOnFrameworkThread(() =>
             {
-                var item = gallery.Remember(title, stored, savedAudio);
+                var item = gallery.Remember(title, stored, savedAudio, selectedTarget);
                 if (audio == track) audio = savedAudio;
                 // 以后都用图库里的副本，原文件移动也不影响
                 for (int i = 0; i < made.Count; i++)

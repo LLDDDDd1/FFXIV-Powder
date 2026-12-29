@@ -7,6 +7,8 @@ namespace PowderGif;
 /// 图库里的一张图与它上次使用的参数，或由几张图摆成的一套画面
 public sealed class GalleryItem
 {
+    public Placement Spatial { get; set; } = Placement.Default;
+    public Carrier? Target { get; set; }
     public SoundTrack? Audio { get; set; }
     public string Hash { get; set; } = "";
     /// 副本的扩展名，旧记录都是 GIF
@@ -90,8 +92,8 @@ sealed class Gallery(string folder, List<GalleryItem> items)
         small.Save(dest, ImageFormat.Png);
     }
 
-    public GalleryItem Remember(Stored file, string name, float speed, float size, float height, float brightness = 1) =>
-        Remember(name, [new() { Hash = file.Hash, Extension = file.Extension, Bytes = file.Bytes, Speed = speed, Size = size, Height = height, Brightness = brightness }]);
+    public GalleryItem Remember(Stored file, string name, float speed, float size, float height, float brightness = 1, Carrier? target = null) =>
+        Remember(name, [new() { Hash = file.Hash, Extension = file.Extension, Bytes = file.Bytes, Speed = speed, Size = size, Height = height, Brightness = brightness }], target: target);
 
     public string AudioPath(SoundTrack track) => Path.IsPathFullyQualified(track.Source)
         ? track.Source : Path.Combine(folder, Path.GetFileName(track.Source));
@@ -113,7 +115,7 @@ sealed class Gallery(string folder, List<GalleryItem> items)
     }
 
     /// 记下这次使用的参数并排到最前。单张图按内容合并；多张图的画面按图片和名称合并，改名就另存一套。
-    public GalleryItem Remember(string name, IReadOnlyList<GalleryItem> parts, SoundTrack? audio = null)
+    public GalleryItem Remember(string name, IReadOnlyList<GalleryItem> parts, SoundTrack? audio = null, Carrier? target = null)
     {
         GalleryItem item;
         if (parts.Count == 1) item = parts[0];
@@ -122,9 +124,10 @@ sealed class Gallery(string folder, List<GalleryItem> items)
             var key = System.Text.Encoding.UTF8.GetBytes(name + "\n" + string.Join("\n", parts.Select(p => p.Hash).Order(StringComparer.Ordinal)));
             item = new() { Hash = Convert.ToHexStringLower(SHA256.HashData(key))[..32], Layers = [.. parts] };
         }
+        item.Target = target ?? Carrier.Ghost;
         item.Audio = audio;
         (item.Name, item.LastUsed) = (name, DateTime.Now);
-        items.RemoveAll(i => i.Audio?.Source == audio?.Source && i.Hash == item.Hash && i.Layers.Count > 0 == item.Layers.Count > 0);
+        items.RemoveAll(i => (i.Target ?? Carrier.Ghost) == item.Target && i.Audio?.Source == audio?.Source && i.Hash == item.Hash && i.Layers.Count > 0 == item.Layers.Count > 0);
         items.Insert(0, item);
         return item;
     }

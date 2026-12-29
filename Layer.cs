@@ -10,6 +10,8 @@ sealed class Layer : IDisposable
     static readonly SemaphoreSlim Gate = new(2);
 
     public string Source;
+    public Placement Spatial;
+    public Vector3 Center => new(X, Height, Spatial.Z);
     public float Speed, Size, X, Height, Brightness;
     /// 当前图集写入的亮度和边长上限，拖动亮度时先用它换算预览
     public float Baked = 1;
@@ -22,15 +24,19 @@ sealed class Layer : IDisposable
     public int Percent { get; private set; }
     public bool Loading => loading != null;
     public bool Ready => loading == null && Sheet != null && Plan != null;
-    public Spec Spec => new(Source, Speed, Size, X, Height, Brightness);
+    public Spec Spec => new(Source, Speed, Size, X, Height, Brightness) { Spatial = Spatial };
     /// 显存占用，含各级 mip
     public long Memory => Sheet is { } s ? (long)s.Side * s.Side * (s.Packed == null ? 4 : s.Parts) * 4 / 3 : 0;
-    public Box Box => new(X, Height, Sheet == null ? Stage.Meters(1, 1, Size) : Stage.Meters(Sheet.Width, Sheet.Height, Size), Sheet?.Foot ?? 1);
+    public Box Box => new(X, Height, Stage.Meters(Sheet?.Width ?? 1, Sheet?.Height ?? 1, Size) * Spatial.Stretch, Sheet?.Foot ?? 1);
 
     CancellationTokenSource? cancel;
     Task<(Sheet Sheet, IDalamudTextureWrap[] Textures, float Light, int Side)>? loading;
 
-    public Layer(Spec s) => (Source, Speed, Size, X, Height, Brightness) = s;
+    public Layer(Spec s)
+    {
+        (Source, Speed, Size, X, Height, Brightness) = s;
+        Spatial = s.Spatial ?? Placement.Default;
+    }
 
     /// keep 为真时把结果存进切图缓存
     public void Load(int side, Gallery gallery, Cache cache, bool keep, CancellationToken closing)

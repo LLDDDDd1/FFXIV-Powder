@@ -1,12 +1,16 @@
 using System.IO.Compression;
+using System.Numerics;
 using System.Text;
 using System.Text.Json.Nodes;
 namespace PowderGif;
 
 // 移植自粉末制作器 Package.cs，写出部分拆成 Write，供 PMP 与 Penumbra 目录共用。
-record Settings(string Name,string Author,string Description, GearSound? Audio = null, bool Loop = false);
+record Settings(string Name,string Author,string Description, GearSound? Audio = null, bool Loop = false, CarrierPlan? Carrier = null);
 /// 画面里的一张图。X 是画面水平方向的偏移，向右为正；Height 是中心离地高度，单位米。
-record Piece(Sheet Sheet,double Speed,double Size,double Height,double X=0);
+record Piece(Sheet Sheet,double Speed,double Size,double Height,double X=0,Placement? Spatial=null)
+{
+    internal Placement Pose => Spatial ?? Placement.Default;
+}
 
 static class Package
 {
@@ -68,6 +72,9 @@ static class Package
         var parts=new List<Part>();
         int first=0;
         foreach(var piece in pieces){
+            piece.Pose.Validate();
+            if (!double.IsFinite(piece.Size) || piece.Size <= 0 || !double.IsFinite(piece.X) || !double.IsFinite(piece.Height))
+                throw new InvalidDataException(L.T("图片参数无效，请重置摆放。", "Invalid image values. Reset the placement."));
             var plan=Timing.Plan(piece.Sheet.Delays,piece.Speed);
             // 高速时整段可能都快过 30 fps 而显示不到，这样的段不写入
             var used=plan.Keys.Select(k=>k.Frame/piece.Sheet.PerPart).Distinct().ToArray();
@@ -85,8 +92,8 @@ static class Package
         int tracks=many+(settings.Audio==null?0:1);
         int ticks=settings.Audio==null?0:Math.Max(2,checked((int)Math.Ceiling(settings.Audio.Seconds*30)));
         if(ticks>32767)throw new InvalidDataException(L.T("音频过长，请先剪辑。","Audio is too long. Trim it first."));
-        // 面片始终朝向镜头，用世界坐标的话绕到背后左右会颠倒，所以偏移写进模型，所有图像一块板一样整体转动。
-        double anchor=(parts.Min(p=>p.Piece.Height)+parts.Max(p=>p.Piece.Height))/2;
+        // 镜头模式仍共用一块旋转平面。固定模式的位移写进粒子，旋转写进面片。
+        double anchor=Billboard.Anchor(parts.Where(p=>!p.Piece.Pose.Fixed).Select(p=>p.Piece.Height));
         byte[] Int(int n)=>BitConverter.GetBytes(n);
         byte[] Emitter(byte[] v,Part p)
         {
@@ -136,9 +143,25 @@ static class Package
             var piece=parts[n].Piece;
             return Edit(v,("VDrw",x=>{
                 x=(byte[])x.Clone();
+                var pose=piece.Pose;
+                var rotation=pose.Rotation;
+                void Put(int at,double value)=>BitConverter.TryWriteBytes(x.AsSpan(at,2),(Half)value);
+                void Direction(int at,Vector3 axis)
+                {
+                    var dir=Vector3.TransformNormal(axis,rotation);
+                    for(int k=0;k<3;k++) x[at+k]=(byte)Math.Clamp(MathF.Round((dir[k]+1)*127.5f),0,255);
+                }
                 for(int i=0;i<x.Length;i+=36){
-                    Move(i,piece.X);Move(i+2,piece.Height-anchor);
-                    void Move(int at,double by)=>BitConverter.GetBytes((Half)((double)BitConverter.ToHalf(x,at)+by/piece.Size)).CopyTo(x,at);
+                    float u=(float)BitConverter.ToHalf(x,i)*pose.Width, h=(float)BitConverter.ToHalf(x,i+2)*pose.Height;
+                    if(!pose.Fixed){
+                        Put(i,u+piece.X/piece.Size);
+                        Put(i+2,h+(piece.Height-anchor)/piece.Size);
+                    }else{
+                        var point=Vector3.Transform(new Vector3(u,h,0),rotation);
+                        Put(i,point.X);Put(i+2,point.Y);Put(i+4,point.Z);
+                        Direction(i+8,Vector3.UnitZ);
+                        Direction(i+12,Vector3.UnitX);
+                    }
                 }
                 return x;
             }));
@@ -153,7 +176,7 @@ static class Package
                 root=Edit(root,("MdCn",_=>Int(many)));
                 root=Repeat(root,"Modl",many,Board);
             }
-            else if(parts[0].Piece.X!=0)root=Edit(root,("Modl",v=>Board(v,0)));
+            else if(parts[0].Piece.X!=0 || parts[0].Piece.Pose!=Placement.Default)root=Edit(root,("Modl",v=>Board(v,0)));
             root=Repeat(root,"Ptcl",total,(v,n)=>{
                 int at=parts.FindLastIndex(p=>p.First<=n);
                 v=Particle(v,parts[at],n-parts[at].First,anchor);
@@ -205,6 +228,14 @@ static class Package
                 ("Scr",x=>Edit(x,("X",a=>Scroll(a,true)),("Y",a=>Scroll(a,false)))))),
             ("Scl",x=>Edit(x,("X",Size),("Y",Size),("Z",Size))),
             ("Pos",x=>Edit(x,("Y",a=>Curve(a,[(0,(float)height)])))));
+        if(p.Piece.Pose is { Fixed:true } pose)
+        {
+            // Z-normal model in the carrier's coordinates. Do not bias depth towards the camera.
+            v=Edit(v,("RBDT",_=>BitConverter.GetBytes(2)),("CulT",_=>BitConverter.GetBytes(pose.DoubleSided?0:1)),
+                ("DpOf",_=>BitConverter.GetBytes(0f)),
+                ("Pos",x=>Edit(x,("X",a=>Curve(a,[(0,(float)p.Piece.X)])),
+                    ("Y",a=>Curve(a,[(0,(float)p.Piece.Height)])),("Z",a=>Curve(a,[(0,pose.Z)])))));
+        }
         if(p.Used.Length==1)return v;
         var keys=new List<(int,float)>();
         if(own[0].Time>0)keys.Add((0,0));
@@ -229,16 +260,35 @@ static class Package
         meta["Description"]=s.Description;
         meta["Version"]="1.0.0";meta["LastWrite"]=DateTime.UtcNow.ToString("O");
         var files=meta["DefaultData"]!["Files"]!.AsObject();
+        if(s.Carrier is { } target)
+        {
+            // Start from an empty mapping. A minion or normal outfit must not redirect e0137.
+            files.Clear();
+            meta["DefaultData"]!["Manipulations"]=target.Changes.DeepClone();
+            foreach(var (path,bytes) in target.Models)
+            {
+                var model=$"effect/{sprite}_{Path.GetFileName(path)}";
+                files[path]=model.Replace('/', '\\');
+                Put(model,CompressionLevel.Fastest,o=>o.Write(bytes));
+            }
+            if(target.UseNecks)
+                foreach(var race in new[]{"1501","1701","1801"})
+                {
+                    var neck=$"c{race}b0002_top.mdl";
+                    files[$"chara/human/c{race}/obj/body/b0002/model/{neck}"]=$@"effect\{sprite}_{neck}";
+                    Put($"effect/{sprite}_{neck}",CompressionLevel.Optimal,o=>o.Write(Read(stub,"models/"+neck)));
+                }
+        }
         string soundPath=$"sound/vfx/powder_{stamp:N}/track.scd";
         if(s.Audio!=null)files[soundPath]=$@"effect\{sprite}.scd";
-        files[Effect]=$@"effect\{sprite}.avfx";
+        files[s.Carrier?.Effect ?? Effect]=$@"effect\{sprite}.avfx";
         for(int n=0;n<textures.Length;n++)files[Tex(n)]=$@"effect\{Texture(n)}.atex";
         void Put(string name,CompressionLevel level,Action<Stream> write){using var o=create(name,level);write(o);}
         foreach(var entry in stub.Entries){
             string name=entry.FullName;
             if(name=="meta.json")continue;
             if(name.EndsWith(".avfx"))Put($"effect/{sprite}.avfx",CompressionLevel.Optimal,o=>o.Write(Build(Read(stub,name),parts,Tex,s,soundPath)));
-            else Put(name,CompressionLevel.Optimal,o=>{using var input=entry.Open();input.CopyTo(o);});
+            else if(s.Carrier==null)Put(name,CompressionLevel.Optimal,o=>{using var input=entry.Open();input.CopyTo(o);});
         }
         for(int n=0;n<textures.Length;n++){var (sheet,part)=textures[n];Put($"effect/{Texture(n)}.atex",CompressionLevel.Fastest,o=>sheet.WriteTexture(o,part));}
         if(s.Audio!=null)Put($"effect/{sprite}.scd",CompressionLevel.Fastest,o=>o.Write(s.Audio.Bytes));

@@ -40,6 +40,16 @@ if (args[0] == "--preview-check")
     catch (OperationCanceledException) { Console.WriteLine("stop OK"); }
     return;
 }
+if (args[0] is "--carriers" or "--spatial")
+{
+    try
+    {
+        if (args[0] == "--carriers") CarrierTests.Run(args[1], args[2], args[3]);
+        else SpatialTests.Run(args[1], args[2], args[3], args.ElementAtOrDefault(4));
+    }
+    catch (Exception e) { Console.Error.WriteLine(e); Environment.ExitCode = 1; }
+    return;
+}
 if (args[0] == "--sound") { SoundTests.Run(args[1], args[2], args[3]); return; }
 if (args[0] == "--paste") { PasteTests.Run(args[1], args[2]); return; }
 if (args[0] == "--setup")

@@ -19,7 +19,11 @@ sealed class Glamourer(Config config)
         var now = Current();
         if (suits.FirstOrDefault(s => s.Id == now.Item) is { Id: > 0 } worn) return L.T("已经穿着  ", "Already wearing: ") + worn.Name;
         Set(suits[0].Id, [0, 0]);
-        config.Outfits[Plugin.Player.ContentId] = new() { Item = now.Item, Stains = now.Stains };
+        var me = Plugin.Player.ContentId;
+        // A -> B -> C should still restore A. A manual change starts a fresh restore chain.
+        if (!config.Outfits.TryGetValue(me, out var original) || original.Worn != now.Item || original.Worn == 0)
+            config.Outfits[me] = original = new() { Item = now.Item, Stains = now.Stains };
+        original.Worn = suits[0].Id;
         Plugin.Interface.SavePluginConfig(config);
         return L.T("已穿上  ", "Equipped: ") + suits[0].Name;
     });
@@ -31,8 +35,10 @@ sealed class Glamourer(Config config)
         var me = Plugin.Player.ContentId;
         string message;
         // 已经自己换了别的衣服，就不再覆盖
-        if (suits.All(s => s.Id != now.Item)) message = L.T("现在穿的不是幽灵套装，无需换回", "No ghost costume equipped. Nothing to restore.");
-        else if (config.Outfits.TryGetValue(me, out var old))
+        config.Outfits.TryGetValue(me, out var old);
+        if (old is { Worn: > 0 } ? now.Item != old.Worn : suits.All(s => s.Id != now.Item))
+            message = L.T("当前穿着已变更，无需换回", "Outfit changed. Nothing to restore.");
+        else if (old != null)
         {
             Set(old.Item, old.Stains);
             message = L.T("已换回原来的身体装备", "Restored your previous body gear.");

@@ -37,7 +37,11 @@ first = [('Sound', py, 'sound.py', C, '{dir}', G[128, 70], still), ('Clipboard',
     ('图库', C, '--gallery', '{dir}', G[126, 70], G[128, 70]), ('缓存', C, '--cache', '{dir}', G[126, 70], G[1000, 40], still),
     ('安装', C, '--install', G[1000, 40], '{dir}', still), ('亮度', C, '--dim', G[126, 70]),
     ('多图导出', C, '--multi', at('多图.pmp'), still + '*1*1.23*2.31*0', G[140, 10] + '*1*0.5*2.6*-1.9', G[1000, 40] + '*3*0.4*0.7*-1.6', G[126, 70] + '*0.5*0.1*-1*6')]
+first.append(('Spatial', py, 'spatial.py', C, '{dir}', G[128, 70], still))
 skipped = []
+if sqpack := os.environ.get('POWDER_SQPACK'):
+    first.append(('Carriers', C, '--carriers', sqpack, '{dir}', still))
+else: skipped.append('载体扫描（设置 POWDER_SQPACK 指向游戏 sqpack 目录）')
 if os.path.exists(desktop):
     def compare(gif):
         base = at(os.path.basename(gif) + '.基准.pmp')
