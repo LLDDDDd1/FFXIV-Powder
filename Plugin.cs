@@ -13,23 +13,6 @@ public sealed class Installed
     public string Source { get; set; } = "";
 }
 
-/// 重新打开一张图需要的全部信息
-public sealed record Spec(string Source, float Speed, float Size, float X, float Height, float Brightness)
-{
-    public Placement Spatial { get; init; } = Placement.Default;
-}
-
-/// 正在编辑的画面
-public sealed class Scene
-{
-    public string Name { get; set; } = "";
-    public int Selected { get; set; }
-    public List<Spec> Layers { get; set; } = [];
-    public Carrier Target { get; set; } = Carrier.Ghost;
-    public SoundTrack? Audio { get; set; }
-    public bool Same(Scene? other) => other != null && Target == other.Target && Audio == other.Audio && Name == other.Name && Selected == other.Selected && Layers.SequenceEqual(other.Layers);
-}
-
 /// 使用粉末换装之前的身体装备
 public sealed class Outfit
 {
@@ -40,6 +23,7 @@ public sealed class Outfit
 
 public sealed class Config : IPluginConfiguration
 {
+    public bool StayVisible { get; set; }
     public int Version { get; set; } = 1;
     public string Language { get; set; } = "";
     public string LastGif { get; set; } = "";
@@ -88,6 +72,7 @@ public sealed class Plugin : IDalamudPlugin
     public Plugin()
     {
         var config = Interface.GetPluginConfig() as Config ?? new Config();
+        Interface.UiBuilder.DisableUserUiHide = config.StayVisible;
         L.English = config.Language == "en";
         if (config.Version < 3)
         {
@@ -109,6 +94,7 @@ public sealed class Plugin : IDalamudPlugin
 
     public void Dispose()
     {
+        Interface.UiBuilder.DisableUserUiHide = false;
         Interface.UiBuilder.Draw -= windows.Draw;
         Interface.UiBuilder.OpenMainUi -= window.Toggle;
         Interface.UiBuilder.OpenConfigUi -= window.Toggle;

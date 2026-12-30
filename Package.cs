@@ -75,7 +75,7 @@ static class Package
             piece.Pose.Validate();
             if (!double.IsFinite(piece.Size) || piece.Size <= 0 || !double.IsFinite(piece.X) || !double.IsFinite(piece.Height))
                 throw new InvalidDataException(L.T("图片参数无效，请重置摆放。", "Invalid image values. Reset the placement."));
-            var plan=Timing.Plan(piece.Sheet.Delays,piece.Speed);
+            var plan=piece.Pose.Fx.Plan(Timing.Plan(piece.Sheet.Delays,piece.Speed));
             // 高速时整段可能都快过 30 fps 而显示不到，这样的段不写入
             var used=plan.Keys.Select(k=>k.Frame/piece.Sheet.PerPart).Distinct().ToArray();
             parts.Add(new(piece,plan,used,first));
@@ -94,6 +94,8 @@ static class Package
         if(ticks>32767)throw new InvalidDataException(L.T("音频过长，请先剪辑。","Audio is too long. Trim it first."));
         // 镜头模式仍共用一块旋转平面。固定模式的位移写进粒子，旋转写进面片。
         double anchor=Billboard.Anchor(parts.Where(p=>!p.Piece.Pose.Fixed).Select(p=>p.Piece.Height));
+        var bindings=parts.Select(p=>p.Piece.Pose).Where(p=>p.Fixed || p.Fx.Bone.Length>0)
+            .Select(p=>p.Fx.Bone).Distinct().ToList();
         byte[] Int(int n)=>BitConverter.GetBytes(n);
         byte[] Emitter(byte[] v,Part p)
         {
@@ -110,6 +112,11 @@ static class Package
             // Only one sound track per scene. Index 1 stays reserved for the original trigger.
             if(n==many)return Edit(v,("LpEd",_=>Int(settings.Loop?ticks:0)),
                 ("Item",x=>Edit(x,("EdTm",_=>Int(ticks)),("EmNo",_=>Int(n)))));
+            var pose=parts[n].Piece.Pose;
+            if(pose.Fixed || pose.Fx.Bone.Length>0){
+                int binder=2+bindings.IndexOf(pose.Fx.Bone);
+                v=Edit(v,("BnNo",_=>Int(binder)),("Item",x=>Edit(x,("BdNo",_=>Int(binder)))));
+            }
             byte[] End(byte[] _)=>Int(parts[n].Plan.End);
             return Edit(v,("LpEd",End),("Item",x=>n==0?Edit(x,("EdTm",End)):Edit(x,("EdTm",End),("EmNo",_=>Int(n)))));
         }
@@ -118,7 +125,7 @@ static class Package
         {
             byte[] prefix=[];
             v=Repeat(Edit(v,("ItCn",_=>Int(tracks))),"Item",tracks,(x,n)=>
-                prefix=Join(n+1,k=>Edit(x,("TlNo",_=>Int(k==0?0:k+1)))));
+                prefix=Join(n+1,k=>Edit(x,("TlNo",_=>Int(k==0?0:k+1)),("StTm",_=>Int(k<many?parts[k].Piece.Pose.Fx.Start:0)))));
             // Each Trgr contains all scheduled Item rows, then the original cumulative trigger rows.
             // Replace only the template's first Item row, preserving all 12 trigger targets.
             using var result=new MemoryStream();
@@ -127,7 +134,7 @@ static class Package
                 int length=BitConverter.ToInt32(v,i+4),full=8+((length+3)&~3);
                 if(v.AsSpan(i,4).SequenceEqual("rgrT"u8)){
                     int first=prefix.Length/tracks;
-                    if(!v.AsSpan(i+8,length).StartsWith(prefix.AsSpan(0,first)))
+                    if(!v.AsSpan(i+8,length).StartsWith(Edit(prefix[..first],("StTm",_=>Int(0)))))
                         throw new InvalidDataException(L.T("触发器模板不匹配","Unexpected trigger prefix"));
                     writer.Write("rgrT"u8);
                     writer.Write(length+prefix.Length-first);
@@ -153,6 +160,10 @@ static class Package
                 }
                 for(int i=0;i<x.Length;i+=36){
                     float u=(float)BitConverter.ToHalf(x,i)*pose.Width, h=(float)BitConverter.ToHalf(x,i+2)*pose.Height;
+                    for(int channel=20;channel<36;channel+=4){
+                        if(pose.FlipX)Put(i+channel,-(float)BitConverter.ToHalf(x,i+channel));
+                        if(pose.FlipY)Put(i+channel+2,-(float)BitConverter.ToHalf(x,i+channel+2));
+                    }
                     if(!pose.Fixed){
                         Put(i,u+piece.X/piece.Size);
                         Put(i+2,h+(piece.Height-anchor)/piece.Size);
@@ -168,9 +179,10 @@ static class Package
         }
         return Edit(src,("AVFX",root=>{
             root=Edit(root,("PrCn",_=>Int(total)),("TxCn",_=>Int(total)));
+            if(bindings.Count>0) root=AddLocalBinder(root,bindings);
             root=Lines(root,tracks,Line);
             root=Repeat(root,"Emit",tracks,(v,n)=>n==many?GearSound.Emitter(soundPath,ticks):Emitter(v,parts[n]));
-            if(tracks>1)
+            if(tracks>1 || parts[0].Piece.Pose.Fx.Start>0)
                 root=Edit(root,("Schd",Schedule),("EmCn",_=>Int(tracks)),("TlCn",v=>Int(BitConverter.ToInt32(v)+tracks-1)));
             if(many>1){
                 root=Edit(root,("MdCn",_=>Int(many)));
@@ -186,6 +198,30 @@ static class Package
             return Repeat(root,"Tex",total,(_,n)=>Encoding.ASCII.GetBytes(path(n)+"\0"));
         }));
     }
+    // Keep binders 0/1 for original triggers, billboards and sound. A local image must
+    // inherit the carrier orientation on spawn and while the effect is running.
+    static byte[] AddLocalBinder(byte[] root,List<string> bindings)
+    {
+        int count=0;
+        for(int i=0;i<root.Length;){
+            int end=i+8+((BitConverter.ToInt32(root,i+4)+3)&~3);
+            if(root.AsSpan(i,4).SequenceEqual("dniB"u8) && ++count==2){
+                var copy=Join(bindings.Count,k=>{
+                    var name=bindings[k];
+                    var bytes=Encoding.ASCII.GetBytes(name);
+                    Array.Resize(ref bytes,(bytes.Length+4)&~3);
+                    return Edit(root[i..end],("Bind",b=>Edit(b,("bStG",_=>[0]),("bFTO",_=>[255]),
+                        ("PrpS",s=>name.Length==0?s:Edit(s,("BPTP",_=>BitConverter.GetBytes(3)),
+                            ("BPID",_=>BitConverter.GetBytes(3)),("Name",_=>bytes))))));
+                });
+                byte[] result=[..root.AsSpan(0,end),..copy,..root.AsSpan(end)];
+                return Edit(result,("BdCn",_=>BitConverter.GetBytes(2+bindings.Count)));
+            }
+            i=end;
+        }
+        throw new InvalidDataException(L.T("缺少载体绑定", "Missing target binder"));
+    }
+
     static byte[] Join(int n,Func<int,byte[]> make)
     {
         using var ms=new MemoryStream();
@@ -235,6 +271,25 @@ static class Package
                 ("DpOf",_=>BitConverter.GetBytes(0f)),
                 ("Pos",x=>Edit(x,("X",a=>Curve(a,[(0,(float)p.Piece.X)])),
                     ("Y",a=>Curve(a,[(0,(float)p.Piece.Height)])),("Z",a=>Curve(a,[(0,pose.Z)])))));
+        }
+        var fx=p.Piece.Pose.Fx;
+        if(fx!=new Effects()){
+            v=Edit(v,("RMT",_=>BitConverter.GetBytes(fx.Blend)),
+                ("Col",c=>Edit(c,("Bri",a=>Curve(a,[(0,fx.Glow)])),("SclA",a=>Curve(a,[(0,fx.Alpha)])))));
+            if(fx.Motion){
+                int period=fx.Period(p.Plan.End);
+                byte[] Wave(byte[] a,Func<float,float> sample){
+                    int steps=Math.Min(96,period);
+                    var values=Enumerable.Range(0,steps+1).Select(j=>(int)Math.Round(j*(double)period/steps));
+                    return Edit(Curve(a,values.Select(t=>(t,sample((float)t/period)))),("BvPo",_=>BitConverter.GetBytes(1)));
+                }
+                var origin=p.Piece.Pose.Fixed?new Vector3((float)p.Piece.X,(float)p.Piece.Height,p.Piece.Pose.Z):new Vector3(0,(float)height,0);
+                byte[] ScaleAt(byte[] a)=>Wave(a,t=>(float)p.Piece.Size*(1+fx.Pulse*fx.Wave(t)));
+                v=Edit(v,("Pos",x=>Edit(x,("X",a=>Wave(a,t=>fx.Position(origin,t).X)),
+                        ("Y",a=>Wave(a,t=>fx.Position(origin,t).Y)),("Z",a=>Wave(a,t=>fx.Position(origin,t).Z)))),
+                    ("Scl",x=>Edit(x,("X",ScaleAt),("Y",ScaleAt),("Z",ScaleAt))),
+                    ("Rot",x=>Edit(x,("Z",a=>Wave(a,t=>MathF.Tau*fx.Turns*t)))));
+            }
         }
         if(p.Used.Length==1)return v;
         var keys=new List<(int,float)>();

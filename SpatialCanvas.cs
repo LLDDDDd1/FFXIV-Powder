@@ -16,12 +16,17 @@ sealed partial class MainWindow
     SpriteFrame? CurrentFrame(Layer l)
     {
         if (l.Sheet is not { } s || l.Plan is not { } p || l.Textures.Length != s.Parts) return null;
-        int time = (int)(clock.Elapsed.TotalSeconds * 30 % p.End);
+        var fx = l.Spatial.Fx;
+        var elapsed = clock.Elapsed.TotalSeconds * 30 - fx.Start;
+        if (elapsed < 0) return null;
+        int time = (int)(elapsed % p.End);
         int frame = p.Keys.Last(k => k.Time <= time).Frame;
         var r = s.Rect(frame);
-        uint tint = ImGui.ColorConvertFloat4ToU32(new(new Vector3(Math.Min(1, l.Brightness / l.Baked)), 1));
+        uint tint = ImGui.ColorConvertFloat4ToU32(new(new Vector3(Math.Min(1, fx.Glow * l.Brightness / l.Baked)), fx.Alpha));
         var middle = new Vector2(r.X + r.Width / 2f, r.Y + r.Height / 2f);
         var half = new Vector2(s.Width, s.Height) * (s.Inner / 2f / Math.Max(s.Width, s.Height));
+        if (l.Spatial.FlipX) half.X *= -1;
+        if (l.Spatial.FlipY) half.Y *= -1;
         return new(l.Textures[frame / s.PerPart].Handle, (middle - half) / s.Side, (middle + half) / s.Side, tint);
     }
 
@@ -46,7 +51,7 @@ sealed partial class MainWindow
             yaw -= io.MouseDelta.X * .009f;
             pitch = Math.Clamp(pitch + io.MouseDelta.Y * .009f, -MathF.PI / 2, MathF.PI / 2);
         }
-        View3D Camera() => new(corner, area, focus, yaw, pitch, distance);
+        View3D Camera() => new(corner, area, focus, yaw, pitch, distance, orthographic);
         if (active && gesture == null && ImGui.IsMouseDragging(ImGuiMouseButton.Middle))
             focus += Camera().Pan(io.MouseDelta, distance);
         var view = Camera();
@@ -59,7 +64,7 @@ sealed partial class MainWindow
         for (int i = 0; i < layers.Count; i++)
         {
             var l = layers[i];
-            planes[i] = Surface.Create(view, l.Center, l.Box.Size, l.Spatial, anchor);
+            planes[i] = AnimatedPlane(view, l, anchor);
             float depth = planes[i].Pick(view, mouse);
             if (float.IsFinite(depth) && depth <= nearest) { picked = i; nearest = depth; }
         }
@@ -103,7 +108,7 @@ sealed partial class MainWindow
             {
                 var p = planes[i];
                 if (i != selected && !p.Visible(view)) continue;
-                uint color = i == selected ? Highlight : i == picked && hover ? 0xCEFFFFFF : 0x55FFFFFF;
+                uint color = i == selected ? Highlight : Marked(i) ? 0xFFFFC278 : i == picked && hover ? 0xCEFFFFFF : 0x55FFFFFF;
                 var a = p.At(0, 0); var b = p.At(1, 0); var c = p.At(1, 1); var d = p.At(0, 1);
                 Line(view, a, b, color, ui); Line(view, b, c, color, ui);
                 Line(view, c, d, color, ui); Line(view, d, a, color, ui);
@@ -116,17 +121,23 @@ sealed partial class MainWindow
                 var feet = current.Center with { Y = 0 };
                 Line(view, feet, current.Center, 0x80989288, ui);
                 if (view.Depth(feet) >= View3D.Near) draw.AddCircleFilled(view.Project(feet), 3 * ui, 0xAFBCB3A8);
-                handle = Handles(view, current.Center, mouse, ui, hover, area.Y);
+                if (!boxMode) handle = Handles(view, selectedTool == Tool.Move ? current.Center : Pivot(current), mouse, ui, hover, area.Y);
             }
-            if (hover && ImGui.IsMouseClicked(ImGuiMouseButton.Left))
+            if (hover && ImGui.IsMouseClicked(ImGuiMouseButton.Left) && (boxMode || picked < 0 && handle == NoHandle))
             {
-                if (handle == NoHandle && picked >= 0) selected = picked;
+                boxStart = mouse;
+                extendBox = io.KeyCtrl || io.KeyShift;
+            }
+            else if (hover && ImGui.IsMouseClicked(ImGuiMouseButton.Left))
+            {
+                if (handle == NoHandle && picked >= 0 && !PickLayer(picked, true)) picked = -1;
                 if ((handle != NoHandle || picked >= 0) && Chosen is { Spatial.Fixed: true } l)
                 {
                     bool free = handle < 0 || handle == FreeMove;
-                    gesture = new(l, free ? FreeMove : handle, free ? Tool.Move : selectedTool, mouse, l.Center, l.Size, l.Spatial);
+                    gesture = new(l, free ? FreeMove : handle, free ? Tool.Move : selectedTool, mouse, l.Center, l.Size, l.Spatial, Pivot(l), free ? Vector3.Zero : Axis(handle), group.ToDictionary(item => item, State));
                 }
             }
+            if (boxStart != null) BoxSelect(mouse, (i,a,b) => planes[i].InsideBox(view,a,b));
             if (gesture != null || (hover && (picked >= 0 || handle != NoHandle))) ImGui.SetMouseCursor(ImGuiMouseCursor.Hand);
             if (Chosen != null)
             {
@@ -210,7 +221,7 @@ sealed partial class MainWindow
         float depth = view.Depth(center);
         if (depth <= View3D.Near) return NoHandle;
         var c = view.Project(center);
-        float radius = Math.Min(65 * ui, .28f * height), length = radius * depth / view.Focal;
+        float radius = Math.Min(65 * ui, .28f * height), length = radius * view.ScaleDepth(depth) / view.Focal;
         int hot = NoHandle;
         float best = 8 * ui;
         void Test(int axis, float distance)
@@ -225,12 +236,12 @@ sealed partial class MainWindow
             const int segments = 64;
             for (int k = 0; k < 3; k++)
             {
-                var toEye = Vector3.Normalize(view.Eye - center);
-                if (Math.Abs(Vector3.Dot(toEye, Axes[k])) < .05f) continue;
+                var toEye = view.Ortho > 0 ? view.Back : Vector3.Normalize(view.Eye - center);
+                if (Math.Abs(Vector3.Dot(toEye, Axis(k))) < .05f) continue;
                 Vector2 At(int i)
                 {
                     float t = MathF.Tau * i / segments;
-                    return view.Project(center + length * (MathF.Cos(t) * Axes[(k + 1) % 3] + MathF.Sin(t) * Axes[(k + 2) % 3]));
+                    return view.Project(center + length * (MathF.Cos(t) * Axis((k + 1) % 3) + MathF.Sin(t) * Axis((k + 2) % 3)));
                 }
                 var prev = At(0);
                 for (int i = 1; i <= segments; i++)
@@ -256,7 +267,7 @@ sealed partial class MainWindow
         {
             for (int i = 0; i < 3; i++)
             {
-                var tip = view.Project(center + length * Axes[i]);
+                var tip = view.Project(center + length * Axis(i));
                 if (Vector2.Distance(c, tip) < 13 * ui) continue;
                 var direction = Vector2.Normalize(tip - c);
                 var edge = new Vector2(direction.Y, -direction.X) * 4.5f * ui;

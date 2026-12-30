@@ -8,7 +8,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="..\Carrier.cs;..\GearSound.cs;..\AudioSource.cs;..\ClipboardImage.cs;..\Language.cs;..\Sheet.cs;..\Bc7.cs;..\Stage.cs;..\Gallery.cs;..\Frames.cs;..\Cache.cs;..\Package.cs" />
-    <Compile Include="..\CarrierCatalog.cs;..\Spatial.cs" />
+    <Compile Include="..\CarrierCatalog.cs;..\Spatial.cs;..\Project.cs" />
     <PackageReference Include="Lumina" Version="8.0.1" />
     <PackageReference Include="Lumina.Excel" Version="7.5.0" />
     <PackageReference Include="NAudio.Wasapi" Version="2.3.0" />

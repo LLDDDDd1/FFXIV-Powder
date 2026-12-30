@@ -147,7 +147,7 @@ sealed partial class MainWindow : Window, IDisposable
         foreach (var layer in layers) layer.Dispose();
     }
 
-    public override void OnClose() { StopPreview(); Keep(); Plugin.Interface.SavePluginConfig(config); }
+    public override void OnClose() { live = false; refreshAt = 0; boxStart = null; StopPreview(); Keep(); Plugin.Interface.SavePluginConfig(config); }
 
     /// 第一次打开窗口时恢复上次的画面，没有记录就用图库里最近一次的
     void Reopen()
@@ -157,10 +157,11 @@ sealed partial class MainWindow : Window, IDisposable
         if (config.Scene is { } scene)
         {
             Show(scene.Name, scene.Layers, true, scene.Audio, scene.Target);
-            selected = Math.Clamp(scene.Selected, 0, Math.Max(0, layers.Count - 1));
+            Single(Math.Clamp(scene.Selected, 0, Math.Max(0, layers.Count - 1)));
             current = gallery.Items.FirstOrDefault(i => (i.Target ?? Carrier.Ghost) == target && i.Name == scene.Name && i.Audio == scene.Audio && i.Parts().Select(Of).SequenceEqual(scene.Layers));
         }
         else if (gallery.Items.Count > 0) Open(gallery.Items[0]);
+        CleanProjects();
     }
 
     /// 画面有变化就存盘，这样重载插件、登出或游戏意外退出后都能恢复
@@ -205,12 +206,13 @@ sealed partial class MainWindow : Window, IDisposable
         Changed();
     }
 
-    void Add(IEnumerable<string> files, bool rememberPath = true)
+    void Add(IEnumerable<string> files, bool rememberPath = true, bool spatial = false)
     {
         foreach (var file in files.Select(Tidy))
         {
             if (!Exists(file, rememberPath)) continue;
-            Append(Chosen is { } like ? new(file, 1, like.Size, 0, like.Height, like.Brightness) { Spatial = like.Spatial } : new(file, config.Speed, config.Size, 0, config.Height, config.Brightness));
+            Spec next = Chosen is { } like ? new(file, 1, like.Size, 0, like.Height, like.Brightness) { Spatial = like.Spatial } : new(file, config.Speed, config.Size, 0, config.Height, config.Brightness);
+            Append(next with { Spatial = next.Spatial with { Fixed = spatial || next.Spatial.Fixed, Group = 0 } });
             if (layers.Count == 1) name = Path.GetFileNameWithoutExtension(file);
         }
     }
@@ -227,17 +229,17 @@ sealed partial class MainWindow : Window, IDisposable
         }
         frameScene = true;
         layers.Add(layer);
-        selected = layers.Count - 1;
+        Single(layers.Count - 1);
         Load(layer);
         Changed();
     }
 
     void Remove(Layer layer)
     {
-        (gesture, drag) = (null, null);
+        (gesture, drag, boxStart) = (null, null, null);
         layers.Remove(layer);
         layer.Dispose();
-        selected = Math.Max(0, Math.Min(selected, layers.Count - 1));
+        Single(Math.Max(0, Math.Min(selected, layers.Count - 1)));
         Changed();
     }
 
@@ -263,7 +265,9 @@ sealed partial class MainWindow : Window, IDisposable
         foreach (var layer in layers) layer.Dispose();
         layers.Clear();
         layers.AddRange(made);
-        (name, selected) = (title, 0);
+        name = title;
+        boxStart = null;
+        Single(0);
         Changed();
         foreach (var layer in layers) Load(layer, keep);
     }
@@ -325,6 +329,7 @@ sealed partial class MainWindow : Window, IDisposable
         }
         dialogs.Draw();
         using (ImRaii.Disabled(working != null || Loading)) LanguagePicker(false);
+        EditBar();
         using (var tabs = ImRaii.TabBar("tabs"))
         {
             if (tabs)
@@ -333,6 +338,8 @@ sealed partial class MainWindow : Window, IDisposable
                     if (tab) using (ImRaii.Disabled(working != null)) DrawEditor();
                 using (var tab = ImRaii.TabItem(L.T("3D 摆放###layout", "3D Layout###layout")))
                     if (tab) using (ImRaii.Disabled(working != null)) DrawSpatial();
+                using (var tab = ImRaii.TabItem(L.T("特效###effects", "Effects###effects")))
+                    if (tab) using (ImRaii.Disabled(working != null)) DrawEffects();
                 using (var tab = ImRaii.TabItem(L.T("载体###targets", "Target###targets")))
                     if (tab) using (ImRaii.Disabled(working != null)) DrawTargets();
                 using (var tab = ImRaii.TabItem(L.T($"图库 ({gallery.Items.Count})###gallery", $"Gallery ({gallery.Items.Count})###gallery")))
@@ -356,10 +363,11 @@ sealed partial class MainWindow : Window, IDisposable
     void DrawEditor()
     {
         DrawSource();
+        if (layers.Count > 1) ImGui.Checkbox(L.T("框选", "Box select"), ref boxMode);
         DrawLayers();
         float height = Math.Clamp(Room() - options, 180 * ImGuiHelpers.GlobalScale, 520 * ImGuiHelpers.GlobalScale);
         float start = ImGui.GetCursorPosY() + height;
-        if (layers.Any(l => l.Spatial.Fixed))
+        if (layers.Any(l => l.Spatial.Fixed || l.Spatial.Fx.Motion))
         {
             DrawSpatialCanvas(height);
             ImGui.TextDisabled(L.T("在「3D 摆放」页调整空间位置和朝向。", "Open 3D Layout to edit position and orientation."));
@@ -425,6 +433,7 @@ sealed partial class MainWindow : Window, IDisposable
                 {
                     if (audio != null && removed.Audio?.Source == audio.Source) StopPreview();
                     var gone = gallery.Remove(removed);
+                    ResetHistory();
                     if (audio != null && removed.Audio?.Source == audio.Source && !File.Exists(gallery.AudioPath(audio))) audio = null;
                     if (previous is { Audio: { } prevAudio } lastAudio && removed.Audio?.Source == prevAudio.Source && !File.Exists(gallery.AudioPath(prevAudio)))
                         previous = (lastAudio.Name, lastAudio.Layers, null, lastAudio.Target);
@@ -522,6 +531,7 @@ sealed partial class MainWindow : Window, IDisposable
             var from = gallery.Use(dest);
             foreach (var layer in inside) layer.Source = Path.Combine(gallery.Folder, Path.GetFileName(layer.Source));
             if (previous is { } last) previous = (last.Name, last.Layers.ConvertAll(l => l with { Source = Storage.Relocate(l.Source, from, dest) }), last.Audio, last.Target);
+            ResetHistory();
             if (config.Scene != null)
                 config.Scene.Layers = config.Scene.Layers.ConvertAll(l => l with { Source = Storage.Relocate(l.Source, from, dest) });
             config.LastGif = Storage.Relocate(config.LastGif, from, dest);
@@ -545,7 +555,7 @@ sealed partial class MainWindow : Window, IDisposable
         applyWhenLoaded = true;
     }
 
-    async Task<string> PasteImage()
+    async Task<string> PasteImage(bool spatial)
     {
         var stored = await ClipboardImage.Read(gallery, closing.Token);
         return await Plugin.Framework.RunOnFrameworkThread(() =>
@@ -559,14 +569,14 @@ sealed partial class MainWindow : Window, IDisposable
                 gallery.Remember(stored, title, config.Speed, config.Size, config.Height, config.Brightness, target);
                 Plugin.Interface.SavePluginConfig(config);
             }
-            Add([source], false);
+            Add([source], false, spatial);
             if (layers.Count == 1) name = saved?.Name ?? title;
             Keep();
             return L.T("已从剪切板添加图片", "Added image from clipboard.");
         });
     }
 
-    void DrawSource()
+    void DrawSource(bool spatial = false)
     {
         void Pick(string title, int count, Action<List<string>> use)
         {
@@ -574,11 +584,14 @@ sealed partial class MainWindow : Window, IDisposable
             dialogs.OpenFileDialog(title, L.T("图片{.gif,.apng,.png,.jpg,.jpeg,.jfif}", "Images{.gif,.apng,.png,.jpg,.jpeg,.jfif}"), (ok, files) => { if (ok && files.Count > 0 && working == null) use(files); },
                 count, Directory.Exists(folder) ? folder : null);
         }
-        if (ImGui.Button(L.T("选择图片", "Choose image"))) Pick(L.T("选择图片", "Choose image"), 1, files => Replace(files[0]));
-        if (layers.Count > 0 && ImGui.IsItemHovered()) ImGui.SetTooltip(L.T("更换选中的图，位置和参数不变", "Replace the selected image and keep its position and settings."));
-        ImGui.SameLine();
+        if (!spatial)
+        {
+            if (ImGui.Button(L.T("选择图片", "Choose image"))) Pick(L.T("选择图片", "Choose image"), 1, files => Replace(files[0]));
+            if (layers.Count > 0 && ImGui.IsItemHovered()) ImGui.SetTooltip(L.T("更换选中的图，位置和参数不变", "Replace the selected image and keep its position and settings."));
+            ImGui.SameLine();
+        }
         using (ImRaii.Disabled(layers.Count >= Package.MaxPieces))
-            if (ImGui.Button(L.T("添加图片", "Add images"))) Pick(L.T("添加图片，可多选", "Add one or more images"), 0, files => Add(files));
+            if (ImGui.Button(L.T("添加图片", "Add images"))) Pick(L.T("添加图片，可多选", "Add one or more images"), 0, files => Add(files, spatial: spatial));
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled)) ImGui.SetTooltip(L.T($"在同一个画面里再放一张，最多 {Package.MaxPieces} 张。\n图库里的图可以右键「加到当前画面」。", $"Use up to {Package.MaxPieces} images per scene.\nRight-click a gallery item to add it."));
         ImGui.SameLine();
         bool full = layers.Count >= Package.MaxPieces;
@@ -587,10 +600,11 @@ sealed partial class MainWindow : Window, IDisposable
                      io.KeyCtrl && !io.KeyAlt && !io.KeyShift && ImGui.IsKeyPressed(ImGuiKey.V, false);
         using (ImRaii.Disabled(full))
             if ((ImGui.Button(L.T("从剪切板导入", "Import from clipboard")) || paste) && !full && working == null)
-                working = PasteImage();
+                working = PasteImage(spatial);
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip(full ? L.T("图片数量已达上限", "Image limit reached.") :
                 L.T("Ctrl+V 添加剪切板图片并保存到图库。动图请复制原文件。", "Ctrl+V adds an image and saves it to the gallery. Copy the original file for animation."));
+        if (spatial) return;
         ImGui.SetNextItemWidth(-ImGui.CalcTextSize(L.T("载入", "Load")).X - ImGui.GetStyle().FramePadding.X * 2 - ImGui.GetStyle().ItemSpacing.X);
         bool enter = ImGui.InputTextWithHint("##path", L.T("也可以粘贴文件路径", "Or paste a file path"), ref path, 1024, ImGuiInputTextFlags.EnterReturnsTrue);
         ImGui.SameLine();
@@ -600,16 +614,19 @@ sealed partial class MainWindow : Window, IDisposable
     void DrawLayers()
     {
         if (layers.Count < 2) return;
+        if (ImGui.GetIO().KeyCtrl && Shortcut(ImGuiKey.A)) group.UnionWith(layers);
+        SelectionBar();
         for (int i = 0; i < layers.Count; i++)
         {
             using var id = ImRaii.PushId(i);
-            using (ImRaii.PushColor(ImGuiCol.Button, ImGui.GetColorU32(ImGuiCol.ButtonActive), i == selected))
-                if (ImGui.Button(L.T($"图 {i + 1}", $"#{i + 1}"))) { selected = i; Hint(layers[i]); }
+            using (ImRaii.PushColor(ImGuiCol.Button, i == selected ? ImGui.GetColorU32(ImGuiCol.ButtonActive) : 0xFF735738u, Marked(i)))
+                if (ImGui.Button(L.T($"图 {i + 1}", $"#{i + 1}"))) { PickLayer(i, false); Hint(layers[selected]); }
             if (ImGui.IsItemHovered()) ImGui.SetTooltip(Path.GetFileName(layers[i].Source));
             if (ImGui.GetCursorScreenPos().X + ImGui.GetContentRegionAvail().X - ImGui.GetItemRectMax().X > 85 * ImGuiHelpers.GlobalScale) ImGui.SameLine();
         }
-        if (ImGui.Button(L.T("移除", "Remove")) && Chosen is { } layer) Remove(layer);
-        if (ImGui.IsItemHovered()) ImGui.SetTooltip(L.T($"把图 {selected + 1} 从画面里拿掉，不删除文件", $"Remove image {selected + 1} from the scene. The file is kept."));
+        if (ImGui.Button(L.T("移除", "Remove")))
+            foreach (var item in Selection.ToArray()) Remove(item);
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip(L.T("移除选中图片，保留原文件。", "Remove selected images. Original files are kept."));
     }
 
     /// 左右和高度的调节范围，米
@@ -628,10 +645,15 @@ sealed partial class MainWindow : Window, IDisposable
         bool Inside(Layer l) { var p = mouse - corner; var (a, b) = (stage.Min(l.Box), stage.Max(l.Box)); return p.X >= a.X && p.Y >= a.Y && p.X <= b.X && p.Y <= b.Y; }
         // 重叠时优先选中的，其次是画在上面的
         var under = Chosen is { } c && Inside(c) ? c : layers.FindLast(Inside);
-        if (ImGui.IsItemActivated() && under != null)
+        if (ImGui.IsItemActivated() && (boxMode || under == null))
         {
-            selected = layers.IndexOf(under);
-            drag = (stage, under, mouse, under.X, under.Height);
+            boxStart = mouse;
+            extendBox = ImGui.GetIO().KeyCtrl || ImGui.GetIO().KeyShift;
+        }
+        else if (ImGui.IsItemActivated() && under != null)
+        {
+            if (PickLayer(layers.IndexOf(under), true))
+                drag = (stage, under, mouse, under.X, under.Height);
         }
         if (!ImGui.IsItemActive()) drag = null;
         if (drag is { } d && ImGui.IsMouseDragging(ImGuiMouseButton.Left))
@@ -642,7 +664,9 @@ sealed partial class MainWindow : Window, IDisposable
             if (Math.Abs(x) < 6 * ui / stage.Scale) x = 0; // 靠近正中时吸附
             if (x != d.Layer.X || h != d.Layer.Height)
             {
+                var old = d.Layer.Center;
                 (d.Layer.X, d.Layer.Height) = (x, h);
+                TransformOthers(d.Layer, old, d.Layer.Size, d.Layer.Spatial);
                 Changed();
             }
         }
@@ -680,9 +704,16 @@ sealed partial class MainWindow : Window, IDisposable
         for (int i = 0; i < layers.Count; i++)
         {
             var (from, to) = (corner + stage.Min(layers[i].Box), corner + stage.Max(layers[i].Box));
-            draw.AddRect(from, to, i == selected ? 0xFF4FC3FF : 0x60FFFFFF, 0, ImDrawFlags.None, 1.5f * ui);
+            draw.AddRect(from, to, Marked(i) ? 0xFF4FC3FF : 0x60FFFFFF, 0, ImDrawFlags.None, 1.5f * ui);
             if (layers.Count > 1) draw.AddText(from + new Vector2(4, 2) * ui, i == selected ? 0xFF4FC3FF : 0xB0FFFFFF, $"{i + 1}");
         }
+        if (boxStart != null)
+            BoxSelect(mouse, (i, min, max) =>
+            {
+                var lo = corner + stage.Min(layers[i].Box);
+                var hi = corner + stage.Max(layers[i].Box);
+                return lo.X >= min.X && lo.Y >= min.Y && hi.X <= max.X && hi.Y <= max.Y;
+            });
         draw.PopClipRect();
 
         var box = Chosen?.Box;
@@ -724,6 +755,7 @@ sealed partial class MainWindow : Window, IDisposable
         {
             config.Quality = quality;
             foreach (var l in layers) Load(l);
+            QueueRefresh();
         }
         bool enable = config.Enable;
         if (ImGui.Checkbox(L.T("写入后自动启用并重绘", "Enable and redraw after applying"), ref enable)) config.Enable = enable;
@@ -749,11 +781,17 @@ sealed partial class MainWindow : Window, IDisposable
     void DrawParameters(Layer layer, ImGuiSliderFlags clamp)
     {
         DrawFacing(layer);
+        var before = layer.Center;
+        float size = layer.Size;
+        float speed = layer.Speed;
         if (ImGui.SliderFloat(L.T("速度", "Speed"), ref layer.Speed, .25f, 3, "%.2f ×", clamp)) { layer.Replan(); Hint(layer); Changed(); }
         if (ImGui.SliderFloat(L.T("大小", "Size"), ref layer.Size, .1f, 3, "%.2f ×", clamp)) Changed();
         if (ImGui.SliderFloat(L.T("左右", "X offset"), ref layer.X, -Far, Far, "%.2f m", clamp)) Changed();
         if (!layer.Spatial.Fixed && ImGui.IsItemHovered()) ImGui.SetTooltip(L.T("0 在角色正中，向右为正。始终按你看到的画面左右，转动镜头不会颠倒。", "0 centers the image. Positive values move right, even when rotating the camera."));
         if (ImGui.SliderFloat(L.T("高度", "Height"), ref layer.Height, Low, High, "%.2f m", clamp)) Changed();
+        if (before != layer.Center || size != layer.Size) TransformOthers(layer, before, size, layer.Spatial);
+        if (speed != layer.Speed)
+            foreach (var other in group.Where(l => l != layer)) { other.Speed = layer.Speed; other.Replan(); }
         float brightness = layer.Brightness;
         ImGui.SetNextItemWidth(ImGui.CalcItemWidth() - ImGui.CalcTextSize(L.T("暗处", "Low light")).X - ImGui.GetStyle().FramePadding.X * 2 - ImGui.GetStyle().ItemSpacing.X);
         if (ImGui.SliderFloat("##brightness", ref brightness, .4f, 1.2f, "%.2f ×", clamp)) { layer.Brightness = brightness; Changed(); }
@@ -763,12 +801,20 @@ sealed partial class MainWindow : Window, IDisposable
         if (ImGui.IsItemHovered()) ImGui.SetTooltip(L.T("夜晚或室内，游戏会把动图提亮约三成，浅色容易发白。\n设为 0.78 可以抵消；白天在室外用 1.00。", "At night or indoors, the game brightens images by about 30%.\nUse 0.78 to compensate or 1.00 in daylight."));
         ImGui.SameLine();
         ImGui.TextUnformatted(L.T("亮度", "Brightness"));
-        if (rebuild && layer.Brightness != layer.Baked) Load(layer);
+        if (rebuild)
+            foreach (var l in Selection)
+            {
+                l.Brightness = layer.Brightness;
+                if (l.Brightness != l.Baked) Load(l);
+            }
         if (ImGui.SmallButton(L.T("恢复默认参数", "Reset settings")))
         {
-            (layer.Speed, layer.Size, layer.X, layer.Height, layer.Brightness) = (1, 1, 0, .94f, 1);
-            layer.Spatial = Placement.Default;
-            if (layer.Baked != 1) Load(layer); else layer.Replan();
+            foreach (var l in Selection)
+            {
+                (l.Speed, l.Size, l.X, l.Height, l.Brightness) = (1, 1, 0, .94f, 1);
+                l.Spatial = Placement.Default with { Group = l.Spatial.Group };
+                if (l.Baked != 1) Load(l); else l.Replan();
+            }
             Changed();
         }
     }
@@ -867,14 +913,16 @@ sealed partial class MainWindow : Window, IDisposable
     void Start(Func<IReadOnlyList<Piece>, Settings, Task<string>> job)
     {
         if (!Ready || working != null) return;
+        Record();
         // 下次打开时第一张图沿用这些参数
         (config.Speed, config.Size, config.Height, config.Brightness) = (layers[0].Speed, layers[0].Size, layers[0].Height, layers[0].Brightness);
         Plugin.Interface.SavePluginConfig(config);
         StopPreview();
+        refreshAt = 0;
         working = Run([.. layers], name.Trim(), job);
     }
 
-    async Task<string> Run(List<Layer> used, string title, Func<IReadOnlyList<Piece>, Settings, Task<string>> job)
+    async Task<string> Run(List<Layer> used, string title, Func<IReadOnlyList<Piece>, Settings, Task<string>> job, bool quick = false)
     {
         // 记下此刻的参数，写入期间界面还能继续调。亮度以图集里实际写入的为准。
         var made = used.ConvertAll(l => (Layer: l, Spec: l.Spec with { Brightness = l.Baked }, Sheet: l.Sheet!, l.Limit));
@@ -889,6 +937,7 @@ sealed partial class MainWindow : Window, IDisposable
             GearSound.Load(gallery.AudioPath(track), track.Volume, closing.Token), closing.Token);
         closing.Token.ThrowIfCancellationRequested();
         var message = await job(pieces, new(title, config.Author.Trim(), description, sound, track?.Loop ?? false, plan));
+        if (quick) return message;
         try
         {
             var savedAudio = track == null ? null : await Task.Run(() => gallery.StoreAudio(track));
@@ -905,13 +954,19 @@ sealed partial class MainWindow : Window, IDisposable
             await Plugin.Framework.RunOnFrameworkThread(() =>
             {
                 var item = gallery.Remember(title, stored, savedAudio, selectedTarget);
+                if (track != null && savedAudio != null) history.Remap(track.Source, savedAudio.Source);
                 if (audio == track) audio = savedAudio;
                 // 以后都用图库里的副本，原文件移动也不影响
                 for (int i = 0; i < made.Count; i++)
-                    if (made[i].Layer.Source == made[i].Spec.Source) made[i].Layer.Source = gallery.Source(stored[i]);
+                    if (made[i].Layer.Source == made[i].Spec.Source)
+                    {
+                        history.Remap(made[i].Spec.Source, gallery.Source(stored[i]));
+                        made[i].Layer.Source = gallery.Source(stored[i]);
+                    }
                 if (layers.SequenceEqual(used)) current = item;
                 Keep();
                 Plugin.Interface.SavePluginConfig(config);
+                CleanProjects();
             });
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException)

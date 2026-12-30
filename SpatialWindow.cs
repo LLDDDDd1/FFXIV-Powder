@@ -8,7 +8,7 @@ namespace PowderGif;
 sealed partial class MainWindow
 {
     enum Tool { Move, Rotate, Scale }
-    sealed record Gesture(Layer Layer, int Axis, Tool Tool, Vector2 From, Vector3 Center, float Size, Placement Pose);
+    sealed record Gesture(Layer Layer, int Axis, Tool Tool, Vector2 From, Vector3 Center, float Size, Placement Pose, Vector3 Pivot, Vector3 Direction, Dictionary<Layer, TransformState> Initial);
     Tool selectedTool;
     Gesture? gesture;
     Vector3 focus = new(0, 1, 0);
@@ -24,7 +24,7 @@ sealed partial class MainWindow
         bool billboard = !layer.Spatial.Fixed;
         if (ImGui.Checkbox(L.T("始终面向镜头", "Always face camera"), ref billboard))
         {
-            layer.Spatial = layer.Spatial with { Fixed = !billboard };
+            foreach (var l in Selection) l.Spatial = l.Spatial with { Fixed = !billboard, Fx = billboard ? l.Spatial.Fx with { Orbit = 0 } : l.Spatial.Fx };
             gesture = null;
             frameScene = true;
             Changed();
@@ -37,7 +37,7 @@ sealed partial class MainWindow
         bool both = layer.Spatial.DoubleSided;
         if (ImGui.Checkbox(L.T("双面显示", "Both sides"), ref both))
         {
-            layer.Spatial = layer.Spatial with { DoubleSided = both };
+            foreach (var l in Selection) l.Spatial = l.Spatial with { DoubleSided = both };
             Changed();
         }
         if (ImGui.IsItemHovered()) ImGui.SetTooltip(L.T("背面看到的是镜像。", "The back shows a mirrored image."));
@@ -46,32 +46,37 @@ sealed partial class MainWindow
     void DrawSpatial()
     {
         float ui = ImGuiHelpers.GlobalScale;
+        DrawSource(true);
         if (layers.Count == 0)
         {
-            DrawSource();
-            ImGui.TextWrapped(L.T("导入图片后，取消「始终面向镜头」即可在空间中摆放。", "Load an image and turn off Always face camera to place it in 3D."));
+            ImGui.TextWrapped(L.T("在这里添加或粘贴图片，默认跟随载体转动。", "Add or paste images here to rotate with the target by default."));
             return;
         }
         DrawLayers();
         if (Chosen is not { } layer) return;
         DrawFacing(layer);
-        bool fixedMode = layer.Spatial.Fixed;
         ImGui.SameLine();
         if (ImGui.SmallButton(L.T("重置摆放", "Reset pose")))
         {
-            layer.Spatial = new() { Fixed = fixedMode };
-            (layer.X, layer.Height, layer.Size) = (0, .94f, 1);
+            foreach (var l in Selection)
+            {
+                l.Spatial = new() { Fixed = l.Spatial.Fixed, Group = l.Spatial.Group, Fx = l.Spatial.Fx };
+                (l.X, l.Height, l.Size) = (0, .94f, 1);
+            }
             frameScene = true;
             Changed();
         }
+        SpatialTools();
         DrawViewButtons(layer);
         var tall = Math.Max(180 * ui, Room() - spatialFooter);
         DrawSpatialCanvas(tall);
         float start = ImGui.GetCursorPosY();
         if (Chosen is not { } chosen) return;
         var pose = chosen.Spatial;
-        ImGui.TextWrapped(L.T("右键环绕 · 中键平移 · 滚轮缩放 · 拖动时按 Shift 吸附",
-            "Right orbit · Middle pan · Wheel zoom · Shift to snap"));
+        var before = (chosen.Center, chosen.Size, chosen.Spatial);
+        var pivot = Pivot(chosen);
+        ImGui.TextWrapped(L.T("W/E/R 移动旋转缩放 · 右键环绕 · 中键平移 · Shift 吸附",
+            "W/E/R tools · Right orbit · Middle pan · Shift snap"));
         ImGui.TextWrapped(pose.Fixed
             ? L.T("相对载体摆放。X 左右，Y 高度，Z 前后。", "Relative to target. X across, Y height, Z depth.")
             : L.T("当前朝向镜头。取消勾选即可用三维坐标轴。", "Camera-facing. Uncheck above to use the 3D axes."));
@@ -110,7 +115,17 @@ sealed partial class MainWindow
             pose = pose with { Width = stretch.X, Height = stretch.Y };
             edited = true;
         }
-        if (edited) { chosen.Spatial = pose; Changed(); }
+        if (edited)
+        {
+            chosen.Spatial = pose;
+            if (pose.Fixed && (before.Spatial.Angles != pose.Angles || before.Size != chosen.Size))
+            {
+                var delta = Matrix4x4.Transpose(before.Spatial.Rotation) * pose.Rotation;
+                Move(chosen, pivot + Vector3.TransformNormal(before.Center - pivot, delta) * (chosen.Size / before.Size));
+            }
+            TransformOthers(chosen, before.Center, before.Size, before.Spatial);
+            Changed();
+        }
         var size = chosen.Box.Size;
         ImGui.Checkbox(L.T("人物参照", "Reference"), ref reference);
         if (ImGui.IsItemHovered()) ImGui.SetTooltip(L.T("仅用于比较大小。宠物的实际比例和挂点以游戏为准。",
@@ -155,27 +170,33 @@ sealed partial class MainWindow
         float Snap(float v, float step) => ImGui.GetIO().KeyShift ? MathF.Round(v / step) * step : v;
         if (g.Tool == Tool.Scale)
         {
-            var c = view.Project(g.Center);
+            var c = view.Project(g.Pivot);
             float ratio = Vector2.Distance(mouse, c) / Math.Max(1, Vector2.Distance(g.From, c));
             g.Layer.Size = Math.Clamp(Snap(g.Size * ratio, .1f), .1f, 3);
+            Move(g.Layer, g.Pivot + (g.Center-g.Pivot)*(g.Layer.Size/g.Size));
         }
         else if (g.Tool == Tool.Rotate)
         {
-            var axis = Axes[g.Axis];
-            if (view.Angle(g.From, mouse, g.Center, axis, out var angle))
-                g.Layer.Spatial = g.Pose.Turn(axis, Snap(angle, MathF.PI / 12));
+            var axis = g.Direction;
+            if (view.Angle(g.From, mouse, g.Pivot, axis, out var angle))
+            {
+                angle = Snap(angle, MathF.PI / 12);
+                g.Layer.Spatial = g.Pose.Turn(axis, angle);
+                Move(g.Layer, g.Pivot + Vector3.TransformNormal(g.Center-g.Pivot, Matrix4x4.CreateFromAxisAngle(axis,angle)));
+            }
         }
         else if (g.Axis == FreeMove)
         {
             var pos = g.Center + view.Pan(g.From - mouse, view.Depth(g.Center));
-            Move(g.Layer, new(Snap(pos.X, .1f), Snap(pos.Y, .1f), Snap(pos.Z, .1f)));
+            Move(g.Layer, Align(g.Layer,new(Snap(pos.X, .1f), Snap(pos.Y, .1f), Snap(pos.Z, .1f)),Vector3.Zero));
         }
         else
         {
-            var axis = Axes[g.Axis];
+            var axis = g.Direction;
             if (view.Along(g.From, g.Center, axis, out var start) && view.Along(mouse, g.Center, axis, out var current))
-                Move(g.Layer, g.Center + axis * Snap(current - start, .1f));
+                Move(g.Layer, Align(g.Layer,g.Center + axis * Snap(current - start, .1f),axis));
         }
+        TransformOthers(g.Layer, g.Center, g.Size, g.Pose, g.Initial);
         Changed();
     }
 

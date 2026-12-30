@@ -59,7 +59,7 @@ if (args[0] == "--setup")
     foreach (bool english in new[] { true, false, true })
     {
         L.English = english;
-        Ok(L.Title == (english ? "Powder###PowderGif" : "粉末###PowderGif"), "stable window ID");
+        Ok(L.Title == "Powder · 粉末###PowderGif", "stable window ID");
         Ok(Figure.All[0].Name == (english ? "Hyur (M)" : "人族男性"), "live figure translation");
 
     }

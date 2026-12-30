@@ -35,7 +35,7 @@ sealed class Layer : IDisposable
     public Layer(Spec s)
     {
         (Source, Speed, Size, X, Height, Brightness) = s;
-        Spatial = s.Spatial ?? Placement.Default;
+        Spatial = s.Spatial is { } sp ? (sp.Fx == null ? sp with { Fx = new() } : sp) : Placement.Default;
     }
 
     /// keep 为真时把结果存进切图缓存

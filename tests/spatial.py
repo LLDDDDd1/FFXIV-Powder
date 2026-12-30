@@ -29,8 +29,15 @@ def check(name, targets, audio=False):
     assert len(particles) == len(every(fx, 'Tex'))
     schedule = rows(every(get(fx, 'Schd'), 'Item')[-1], 'bEna')
     assert [r['TlNo'] for r in schedule] == [0] + list(range(2, len(emitters) + 1))
+    binds = every(fx, 'Bind')
+    assert len(binds) == num(get(fx, 'BdCn')) == 2 + int(any(t[0] for t in targets))
+    assert num(get(binds[1], 'bFTO')) == 0
+    if len(binds) == 3:
+        assert num(get(binds[2], 'bFTO')) == 255 and num(get(binds[2], 'bStG')) == 0
     seen = set()
     for i, (fixed, pos, size, stretch, angles, both, segments) in enumerate(targets):
+        line = every(fx, 'TmLn')[schedule[i]['TlNo']]
+        assert num(get(line, 'BnNo')) == num(get(line, 'Item', 'BdNo')) == (2 if fixed else 1)
         vertices = get(models[i], 'VDrw')
         assert len(vertices) == 144
         assert struct.unpack('<6H', get(models[i], 'VIdx')) == (0,1,2,1,3,2)
@@ -68,3 +75,26 @@ check('flat', [(True,(0,.9,0),.6,(1,1),(0,0,0),False,1)])
 check('billboard', [(False,(0,.9,0),.6,(1,1),(0,0,0),True,1)])
 check('mixed', [tilt, facing, (True,(-.2,2.2,-.65),.75,(1.8,.7),(18,90,13),False,6)])
 check('sound', [(True,(0,.8,.6),1.2,(1.8,.7),(18,-42,13),True,6), facing], True)
+
+for name in ['singleFX', 'effects']:
+    with zipfile.ZipFile(root/(name+'.pmp')) as z:
+        fx = get(z.read('effect/sprite.avfx'),'AVFX')
+        assert z.testzip() is None
+    delay = rows(every(get(fx,'Schd'),'Item')[-1],'bEna')
+    assert [d['StTm'] for d in delay] == ([15] if name=='singleFX' else [15,30,0,0])
+    binds = every(fx,'Bind')
+    assert get(binds[2],'PrpS','Name').rstrip(b'\0') == b'j_te_l'
+    if name == 'effects':
+        assert get(binds[3],'PrpS','Name').rstrip(b'\0') == b'j_kao'
+        assert [num(get(every(fx,'TmLn')[item['TlNo']], 'Item','BdNo')) for item in delay]==[2,3,1,1]
+    p = get(fx,'Ptcl')
+    assert num(get(p,'RMT'))==2
+    assert abs(curve(get(p,'Col','SclA'))[0][-1]-.4)<.001
+    assert curve(get(p,'Col','Bri'))[0][-1]==3
+    assert struct.unpack_from('<2e', get(fx,'Modl','VDrw'),20)==(.5,-.5)
+    for key,axis,want in [('Scl','X',.81),('Pos','Y',1.15),('Pos','X',.6),('Pos','Z',-.5),('Rot','Z',-math.pi/2)]:
+        block=get(p,key,axis)
+        assert num(get(block,'BvPo'))==1
+        keys=curve(block)
+        assert keys[-1][0]==120 and abs(keys[24][-1]-want)<.001, (key,axis,keys[24])
+    print(name,'motion, mirror, blend, emission, opacity, delay, binders OK')

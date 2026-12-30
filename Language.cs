@@ -4,7 +4,7 @@ static class L
 {
     public static volatile bool English;
     public static string T(string zh, string en) => English ? en : zh;
-    public static string Title => T("粉末", "Powder") + "###PowderGif";
+    public static string Title => "Powder · 粉末###PowderGif";
     public static string Description => T("幽灵套装 · 图片特效（无音乐）", "Ghost costume · Image effect (no audio)");
     public static bool NeedsSetup(string? language) => language is not ("zh" or "en");
 }
