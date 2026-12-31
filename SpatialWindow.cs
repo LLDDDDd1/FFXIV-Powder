@@ -77,26 +77,31 @@ sealed partial class MainWindow
         var pivot = Pivot(chosen);
         ImGui.TextWrapped(L.T("W/E/R 移动旋转缩放 · 右键环绕 · 中键平移 · Shift 吸附",
             "W/E/R tools · Right orbit · Middle pan · Shift snap"));
-        ImGui.TextWrapped(pose.Fixed
+        ImGui.TextWrapped(pose.Fx.Emitting
+            ? L.T("发射起点相对载体摆放。X 左右，Y 高度，Z 前后。", "Spawn origin relative to target. X across, Y height, Z depth.")
+            : pose.Fixed
             ? L.T("相对载体摆放。X 左右，Y 高度，Z 前后。", "Relative to target. X across, Y height, Z depth.")
             : L.T("当前朝向镜头。取消勾选即可用三维坐标轴。", "Camera-facing. Uncheck above to use the 3D axes."));
         using var width = ImRaii.ItemWidth(-103 * ui);
         const ImGuiSliderFlags clamp = ImGuiSliderFlags.AlwaysClamp;
         bool edited = false;
-        if (pose.Fixed)
+        if (pose.Fixed || pose.Fx.Emitting)
         {
             var pos = chosen.Center;
-            var angles = pose.Angles;
-            if (ImGui.DragFloat3(L.T("位置 XYZ", "XYZ position"), ref pos, .01f, -Far, Far, "%.2f m", clamp))
+            if (ImGui.DragFloat3(pose.Fx.Emitting ? L.T("发射起点 XYZ", "Spawn origin XYZ") : L.T("位置 XYZ", "XYZ position"), ref pos, .01f, -Far, Far, "%.2f m", clamp))
             {
                 Move(chosen, pos);
                 pose = chosen.Spatial;
                 edited = true;
             }
-            if (ImGui.DragFloat3(L.T("旋转 XYZ", "XYZ rotation"), ref angles, .5f, -180, 180, "%.1f°", clamp))
+            if (pose.Fixed)
             {
-                pose = pose.WithAngles(angles);
-                edited = true;
+                var angles = pose.Angles;
+                if (ImGui.DragFloat3(L.T("旋转 XYZ", "XYZ rotation"), ref angles, .5f, -180, 180, "%.1f°", clamp))
+                {
+                    pose = pose.WithAngles(angles);
+                    edited = true;
+                }
             }
         }
         else
@@ -137,18 +142,17 @@ sealed partial class MainWindow
 
     void DrawViewButtons(Layer layer)
     {
-        using (ImRaii.Disabled(!layer.Spatial.Fixed))
+        bool canMove = layer.Spatial.Fixed || layer.Spatial.Fx.Emitting;
+        void Mode(Tool tool, string name, bool enabled)
         {
-            void Mode(Tool tool, string name)
-            {
-                using var tint = ImRaii.PushColor(ImGuiCol.Button, ImGui.GetColorU32(ImGuiCol.ButtonActive), selectedTool == tool);
-                if (ImGui.Button(name)) selectedTool = tool;
-                ImGui.SameLine();
-            }
-            Mode(Tool.Move, L.T("移动", "Move"));
-            Mode(Tool.Rotate, L.T("旋转", "Rotate"));
-            Mode(Tool.Scale, L.T("缩放", "Scale"));
+            using var off = ImRaii.Disabled(!enabled);
+            using var tint = ImRaii.PushColor(ImGuiCol.Button, ImGui.GetColorU32(ImGuiCol.ButtonActive), enabled && selectedTool == tool);
+            if (ImGui.Button(name)) selectedTool = tool;
+            ImGui.SameLine();
         }
+        Mode(Tool.Move, L.T("移动", "Move"), canMove);
+        Mode(Tool.Rotate, L.T("旋转", "Rotate"), layer.Spatial.Fixed);
+        Mode(Tool.Scale, L.T("缩放", "Scale"), canMove);
         if (ImGui.Button(L.T("正面", "Front"))) (yaw, pitch) = (0, 0);
         ImGui.SameLine();
         if (ImGui.Button(L.T("侧面", "Side"))) (yaw, pitch) = (MathF.PI / 2, 0);
@@ -206,10 +210,17 @@ sealed partial class MainWindow
         var max = new Vector3(0, 2, 0);
         foreach (var l in layers)
         {
-            var p = new Vector3(l.X, l.Height, l.Spatial.Fixed ? l.Spatial.Z : 0);
-            float radius = l.Box.Size.Length() * .5f;
+            var fx = l.Spatial.Fx;
+            var p = new Vector3(l.X, l.Height, l.Spatial.Fixed || fx.Emitting ? l.Spatial.Z : 0);
+            float radius = Math.Max(l.Box.Size.Length() * .5f, fx.Emitting ? fx.EmitSpread : 0);
             min = Vector3.Min(min, p - new Vector3(radius));
             max = Vector3.Max(max, p + new Vector3(radius));
+            if (fx.Emitting)
+            {
+                var end = p + Vector3.UnitY * (fx.EmitDirection * fx.EmitDistance);
+                min = Vector3.Min(min, end - new Vector3(radius));
+                max = Vector3.Max(max, end + new Vector3(radius));
+            }
         }
         focus = (min + max) / 2;
         var span = max - min;

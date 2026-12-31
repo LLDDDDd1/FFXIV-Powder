@@ -109,7 +109,21 @@ static class SpatialTests
         var stale = Directory.CreateDirectory(Path.Combine(root, "projects", "stale")).FullName;
         Project.Clean(root, [reopened.Layers[0].Source]);
         Check(!Directory.Exists(stale) && File.Exists(reopened.Layers[0].Source), "project cleanup");
-        Save("longbone", fixedImage with { Spatial = special with { Fx = special.Fx with { Bone = new string('a', 31) } } });
+        Save("custombind", fixedImage with { Spatial = special with { Fx = special.Fx with { Bone = "25" } } });
+        var fall = new Placement { Z = .4f, Fx = new Effects { EmitMode = 1, EmitRate = 6, EmitSpread = 1.5f, EmitSpeed = 1f, EmitDistance = 2.4f, EmitTrail = true, Alpha = .8f } };
+        var rise = new Placement { Fixed = true, Z = -.5f, RY = 30, Fx = new Effects { EmitMode = 2, EmitRate = 5, EmitSpread = .8f, EmitSpeed = .6f, EmitDistance = 1.8f, EmitTrail = false, Turns = 1, Seconds = 2, Bone = "j_te_l" } };
+        var showerScene = new Scene { Name = "雨落", Layers = [new Spec(still, 1, .3f, .5f, 2.5f, 1) { Spatial = fall }, new Spec(still, 1, .25f, -.4f, .3f, 1) { Spatial = rise }] };
+        var showerArchive = Path.Combine(root, "Shower.powder");
+        Project.Save(showerArchive, showerScene, t => t.Source);
+        var showerLoaded = Project.Open(showerArchive, root);
+        Check(showerLoaded.Layers[0].Spatial == fall && showerLoaded.Layers[1].Spatial == rise, "emitter project persistence");
+        Save("shower", new Piece(fill, 1, .3, 2.5, .5, fall), new Piece(fill, 1, .25, .3, -.4, rise), fixedImage);
+        try
+        {
+            Save("longemit", new Piece(anim, 1, .5, 2, 0, fall));
+            throw new Exception("accepted multi-segment emitter");
+        }
+        catch (InvalidDataException) { Check(!File.Exists(Path.Combine(root, "longemit.pmp")), "rejected multi-segment emitter"); }
         Save("orbit",reopened.Layers.Select(l=>new Piece(fill,l.Speed,l.Size,l.Height,l.X,l.Spatial)).ToArray());
         Save("singleFX",fixedImage with {Spatial=special});
         Save("tilt", fixedImage);

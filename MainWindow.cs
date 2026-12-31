@@ -367,7 +367,7 @@ sealed partial class MainWindow : Window, IDisposable
         DrawLayers();
         float height = Math.Clamp(Room() - options, 180 * ImGuiHelpers.GlobalScale, 520 * ImGuiHelpers.GlobalScale);
         float start = ImGui.GetCursorPosY() + height;
-        if (layers.Any(l => l.Spatial.Fixed || l.Spatial.Fx.Motion))
+        if (layers.Any(l => l.Spatial.Fixed || l.Spatial.Fx.Motion || l.Spatial.Fx.Emitting))
         {
             DrawSpatialCanvas(height);
             ImGui.TextDisabled(L.T("在「3D 摆放」页调整空间位置和朝向。", "Open 3D Layout to edit position and orientation."));
@@ -414,7 +414,9 @@ sealed partial class MainWindow : Window, IDisposable
                         draw.AddImage(Plugin.Textures.GetFromFile(gallery.Thumb(p.Hash)).GetWrapOrEmpty().Handle, from, from + 2 * ext * fit);
                     }
                     bool has3d = parts.Any(p => (p.Spatial ?? Placement.Default).Fixed);
-                    if (has3d) draw.AddText(at + new Vector2(4, 2) * ui, Highlight, "3D");
+                    bool hasEmit = parts.Any(p => (p.Spatial ?? Placement.Default).Fx?.Emitting == true);
+                    if (hasEmit) draw.AddText(at + new Vector2(4, 2) * ui, Highlight, "FX");
+                    else if (has3d) draw.AddText(at + new Vector2(4, 2) * ui, Highlight, "3D");
                     if (open) draw.AddRect(at, at + new Vector2(side), 0xFF4FC3FF, 6, ImDrawFlags.None, 2 * ui);
                     draw.PushClipRect(at + new Vector2(0, side), at + new Vector2(side, side + line + 4 * ui), true);
                     draw.AddText(at + new Vector2(2 * ui, side + 2 * ui), 0xFFDDDDDD, (item.Audio == null ? "" : "♪ ") + item.Name);

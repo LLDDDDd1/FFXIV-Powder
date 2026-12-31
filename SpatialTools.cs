@@ -15,7 +15,7 @@ sealed partial class MainWindow
     {
         if (pivotMode == 2) return Vector3.Zero;
         if (pivotMode != 1) return l.Center;
-        var points = Selection.Where(i => i.Spatial.Fixed).Select(i => i.Center).ToArray();
+        var points = Selection.Where(i => i.Spatial.Fixed || i.Spatial.Fx.Emitting).Select(i => i.Center).ToArray();
         return points.Length == 0 ? l.Center : points.Aggregate(Vector3.Zero, (a,b) => a+b) / points.Length;
     }
 

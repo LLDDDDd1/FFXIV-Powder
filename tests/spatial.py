@@ -83,9 +83,9 @@ for name in ['singleFX', 'effects']:
     delay = rows(every(get(fx,'Schd'),'Item')[-1],'bEna')
     assert [d['StTm'] for d in delay] == ([15] if name=='singleFX' else [15,30,0,0])
     binds = every(fx,'Bind')
-    assert get(binds[2],'PrpS','Name').rstrip(b'\0') == b'j_te_l'
+    assert num(get(binds[2],'PrpS','BPTP')) == 3 and num(get(binds[2],'PrpS','BPID')) == 33
     if name == 'effects':
-        assert get(binds[3],'PrpS','Name').rstrip(b'\0') == b'j_kao'
+        assert num(get(binds[3],'PrpS','BPTP')) == 3 and num(get(binds[3],'PrpS','BPID')) == 1
         assert [num(get(every(fx,'TmLn')[item['TlNo']], 'Item','BdNo')) for item in delay]==[2,3,1,1]
     p = get(fx,'Ptcl')
     assert num(get(p,'RMT'))==2
@@ -98,3 +98,40 @@ for name in ['singleFX', 'effects']:
         keys=curve(block)
         assert keys[-1][0]==120 and abs(keys[24][-1]-want)<.001, (key,axis,keys[24])
     print(name,'motion, mirror, blend, emission, opacity, delay, binders OK')
+
+with zipfile.ZipFile(root / 'shower.pmp') as z:
+    fx = get(z.read('effect/sprite.avfx'), 'AVFX')
+    assert z.testzip() is None
+emits, ptcls, models, lines, binds = [every(fx, k) for k in ('Emit', 'Ptcl', 'Modl', 'TmLn', 'Bind')]
+assert len(emits) == len(ptcls) == len(models) == 3
+assert len(binds) == num(get(fx, 'BdCn')) == 4
+assert num(get(binds[3], 'PrpS', 'BPTP')) == 3 and num(get(binds[3], 'PrpS', 'BPID')) == 33
+# Emitter 0: falling billboard with world trail (PICd=0)
+assert num(get(lines[0], 'LpEd')) == 0 and struct.unpack('<i', get(lines[0], 'Item', 'EdTm'))[0] == -1
+assert struct.unpack('<f', get(emits[0], 'Life', 'Val'))[0] == -1.0
+assert curve(get(emits[0], 'CrI'))[0][-1] == 5.0
+assert num(get(emits[0], 'ClCn')) == 17
+assert [round(curve(get(emits[0], 'Pos', a))[0][-1], 2) for a in 'XYZ'] == [0.5, 2.5, 0.4]
+it0 = rows(get(emits[0], 'ItPr'), 'bEnb')[0]
+assert it0['TgtB'] == 0 and it0['CrTm'] == 0 and it0['PICd'] == 0
+assert num(get(ptcls[0], 'RBDT')) == 6 and num(get(ptcls[0], 'DpOf')) == 0
+assert abs(curve(get(ptcls[0], 'Pos', 'Y'))[-1][-1] + 2.4) < .001
+assert abs(curve(get(ptcls[0], 'Pos', 'XR'))[0][-1] - 1.5) < .001
+assert abs(curve(get(ptcls[0], 'Pos', 'ZR'))[0][-1] - 1.5) < .001
+assert num(get(ptcls[0], 'Scl', 'ACTR')) == 1
+alpha0 = curve(get(ptcls[0], 'Col', 'A'))
+assert alpha0[0][-1] == 0.0 and alpha0[1][-1] == 1.0 and alpha0[-1][-1] == 0.0
+# Center quad for emitting billboard (no X/Y vertex shift)
+assert struct.unpack_from('<3e', get(models[0], 'VDrw'), 0) == (-1.0, -1.0, 0.0)
+# Emitter 1: rising fixed bone-attached following carrier (PICd=2) with spin
+assert num(get(lines[2], 'LpEd')) == 0 and struct.unpack('<i', get(lines[2], 'Item', 'EdTm'))[0] == -1
+assert num(get(lines[2], 'BnNo')) == 3
+it1 = rows(get(emits[1], 'ItPr'), 'bEnb')[0]
+assert it1['TgtB'] == 1 and it1['CrTm'] == 0 and it1['PICd'] == 2
+assert num(get(ptcls[1], 'RBDT')) == 2
+assert abs(curve(get(ptcls[1], 'Pos', 'Y'))[-1][-1] - 1.8) < .001
+assert num(get(ptcls[1], 'Rot', 'Z', 'BvPo')) == 2
+with zipfile.ZipFile(root / 'custombind.pmp') as z:
+    cb = every(get(z.read('effect/sprite.avfx'), 'AVFX'), 'Bind')[2]
+    assert num(get(cb, 'PrpS', 'BPTP')) == 3 and num(get(cb, 'PrpS', 'BPID')) == 25
+print('shower multi-emitter fall/rise, trail/follow, spread, fade, spin, bone OK')

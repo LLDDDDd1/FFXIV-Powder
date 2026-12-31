@@ -78,6 +78,10 @@ static class Package
             var plan=piece.Pose.Fx.Plan(Timing.Plan(piece.Sheet.Delays,piece.Speed));
             // 高速时整段可能都快过 30 fps 而显示不到，这样的段不写入
             var used=plan.Keys.Select(k=>k.Frame/piece.Sheet.PerPart).Distinct().ToArray();
+            if(piece.Pose.Fx.Emitting && used.Length>1)
+                throw new InvalidDataException(L.T(
+                    "发射模式仅支持静态图和不超过 127 帧的动图，请关闭发射模式或换较短的图。",
+                    "Emitter mode supports still images and animations up to 127 frames. Turn it off or use a shorter image."));
             parts.Add(new(piece,plan,used,first));
             first+=used.Length;
         }
@@ -92,13 +96,25 @@ static class Package
         int tracks=many+(settings.Audio==null?0:1);
         int ticks=settings.Audio==null?0:Math.Max(2,checked((int)Math.Ceiling(settings.Audio.Seconds*30)));
         if(ticks>32767)throw new InvalidDataException(L.T("音频过长，请先剪辑。","Audio is too long. Trim it first."));
-        // 镜头模式仍共用一块旋转平面。固定模式的位移写进粒子，旋转写进面片。
-        double anchor=Billboard.Anchor(parts.Where(p=>!p.Piece.Pose.Fixed).Select(p=>p.Piece.Height));
-        var bindings=parts.Select(p=>p.Piece.Pose).Where(p=>p.Fixed || p.Fx.Bone.Length>0)
-            .Select(p=>p.Fx.Bone).Distinct().ToList();
+        // 镜头模式仍共用一块旋转平面。固定模式的位移写进粒子，旋转写进面片。发射模式把起点写进发射器。
+        double anchor=Billboard.Anchor(parts.Where(p=>!p.Piece.Pose.Fixed && !p.Piece.Pose.Fx.Emitting).Select(p=>p.Piece.Height));
+        var bindings=parts.Select(p=>p.Piece.Pose).Where(p=>p.Fixed || p.Fx.BindId>0 || p.Fx.Emitting)
+            .Select(p=>p.Fx.BindId).Distinct().ToList();
+        int emitting=parts.Count(p=>p.Piece.Pose.Fx.Emitting);
         byte[] Int(int n)=>BitConverter.GetBytes(n);
         byte[] Emitter(byte[] v,Part p)
         {
+            var fx=p.Piece.Pose.Fx;
+            if(fx.Emitting){
+                int limit=fx.EmitChildren(emitting);
+                return Edit(v,
+                    ("Life",x=>Edit(x,("Val",_=>BitConverter.GetBytes(-1f)))),
+                    ("ClCn",_=>Int(limit)),("PrCn",_=>Int(1)),
+                    ("CrC",x=>Curve(x,[(0,1f)])),("CrI",x=>Curve(x,[(0,(float)fx.EmitInterval)])),
+                    ("Pos",x=>Edit(x,("X",a=>Curve(a,[(0,(float)p.Piece.X)])),
+                        ("Y",a=>Curve(a,[(0,(float)p.Piece.Height)])),("Z",a=>Curve(a,[(0,p.Piece.Pose.Z)])))),
+                    ("ItPr",x=>Edit(x,("TgtB",_=>Int(p.First)),("CrTm",_=>Int(0)),("PICd",_=>Int(fx.EmitTrail?0:2)))));
+            }
             int count=p.Used.Length;
             v=Edit(v,("Life",x=>Life(x,p)));
             if(total==1)return v;
@@ -113,10 +129,12 @@ static class Package
             if(n==many)return Edit(v,("LpEd",_=>Int(settings.Loop?ticks:0)),
                 ("Item",x=>Edit(x,("EdTm",_=>Int(ticks)),("EmNo",_=>Int(n)))));
             var pose=parts[n].Piece.Pose;
-            if(pose.Fixed || pose.Fx.Bone.Length>0){
-                int binder=2+bindings.IndexOf(pose.Fx.Bone);
+            if(pose.Fixed || pose.Fx.BindId>0 || pose.Fx.Emitting){
+                int binder=2+bindings.IndexOf(pose.Fx.BindId);
                 v=Edit(v,("BnNo",_=>Int(binder)),("Item",x=>Edit(x,("BdNo",_=>Int(binder)))));
             }
+            if(pose.Fx.Emitting)
+                return Edit(v,("LpEd",_=>Int(0)),("Item",x=>n==0?Edit(x,("EdTm",_=>Int(-1))):Edit(x,("EdTm",_=>Int(-1)),("EmNo",_=>Int(n)))));
             byte[] End(byte[] _)=>Int(parts[n].Plan.End);
             return Edit(v,("LpEd",End),("Item",x=>n==0?Edit(x,("EdTm",End)):Edit(x,("EdTm",End),("EmNo",_=>Int(n)))));
         }
@@ -164,9 +182,11 @@ static class Package
                         if(pose.FlipX)Put(i+channel,-(float)BitConverter.ToHalf(x,i+channel));
                         if(pose.FlipY)Put(i+channel+2,-(float)BitConverter.ToHalf(x,i+channel+2));
                     }
-                    if(!pose.Fixed){
+                    if(!pose.Fixed && !pose.Fx.Emitting){
                         Put(i,u+piece.X/piece.Size);
                         Put(i+2,h+(piece.Height-anchor)/piece.Size);
+                    }else if(!pose.Fixed){
+                        Put(i,u);Put(i+2,h);
                     }else{
                         var point=Vector3.Transform(new Vector3(u,h,0),rotation);
                         Put(i,point.X);Put(i+2,point.Y);Put(i+4,point.Z);
@@ -200,19 +220,18 @@ static class Package
     }
     // Keep binders 0/1 for original triggers, billboards and sound. A local image must
     // inherit the carrier orientation on spawn and while the effect is running.
-    static byte[] AddLocalBinder(byte[] root,List<string> bindings)
+    // FFXIV resolves skeleton attachments by numeric BPID (with BPTP = 3).
+    static byte[] AddLocalBinder(byte[] root,List<int> bindings)
     {
         int count=0;
         for(int i=0;i<root.Length;){
             int end=i+8+((BitConverter.ToInt32(root,i+4)+3)&~3);
             if(root.AsSpan(i,4).SequenceEqual("dniB"u8) && ++count==2){
                 var copy=Join(bindings.Count,k=>{
-                    var name=bindings[k];
-                    var bytes=Encoding.ASCII.GetBytes(name);
-                    Array.Resize(ref bytes,(bytes.Length+4)&~3);
+                    int id=bindings[k];
                     return Edit(root[i..end],("Bind",b=>Edit(b,("bStG",_=>[0]),("bFTO",_=>[255]),
-                        ("PrpS",s=>name.Length==0?s:Edit(s,("BPTP",_=>BitConverter.GetBytes(3)),
-                            ("BPID",_=>BitConverter.GetBytes(3)),("Name",_=>bytes))))));
+                        ("PrpS",s=>id==0?s:Edit(s,("BPTP",_=>BitConverter.GetBytes(3)),
+                            ("BPID",_=>BitConverter.GetBytes(id)))))));
                 });
                 byte[] result=[..root.AsSpan(0,end),..copy,..root.AsSpan(end)];
                 return Edit(result,("BdCn",_=>BitConverter.GetBytes(2+bindings.Count)));
@@ -246,18 +265,44 @@ static class Package
     }
     static byte[] Life(byte[] v,Part p)=>Edit(v,("Val",_=>BitConverter.GetBytes((float)p.Plan.End)));
 
+    static byte[] Chunk(string tag,byte[] payload)
+    {
+        byte[] head=new byte[8];
+        for(int i=0;i<tag.Length;i++) head[tag.Length-1-i]=(byte)tag[i];
+        BitConverter.TryWriteBytes(head.AsSpan(4,4),payload.Length);
+        return [..head,..payload,..new byte[(-payload.Length)&3]];
+    }
+    static byte[] AppendRandom(byte[] axis3,params (string Tag,float Value)[] extras)
+    {
+        byte[]? sample=null;
+        Edit(axis3,("X",x=>sample=x));
+        using var ms=new MemoryStream();
+        ms.Write(axis3);
+        foreach(var (tag,value) in extras)
+            if(value>0) ms.Write(Chunk(tag,Edit(Curve(sample!,[(0,value)]),("RanT",_=>BitConverter.GetBytes(0)),("BvPo",_=>BitConverter.GetBytes(0)))));
+        return ms.ToArray();
+    }
+
     /// 第 n 段的粒子，从自己的第一帧显示到下一段的第一帧
     static byte[] Particle(byte[] v,Part p,int n,double height)
     {
         var sheet=p.Piece.Sheet;
+        var fx=p.Piece.Pose.Fx;
         List<(int Time,int Frame)> Own(int part)=>p.Plan.Keys.Where(k=>k.Frame/sheet.PerPart==p.Used[part]).ToList();
         var own=Own(n);
         byte[] Size(byte[] x)=>Curve(x,[(0,(float)p.Piece.Size)]);
         byte[] Scale(byte[] x)=>Curve(x,[(0,(float)sheet.Inner/sheet.Side)]);
-        byte[] Scroll(byte[] x,bool horizontal)=>Curve(x,own.Select(k=>{
-            var r=sheet.Rect(k.Frame);
-            return (k.Time,((horizontal?r.X:r.Y)+sheet.Inner*.5f)/sheet.Side-.5f);
-        }),2);
+        byte[] Scroll(byte[] x,bool horizontal){
+            IEnumerable<(int Time,int Frame)> list=own;
+            bool repeat=fx.Emitting && own.Count>1;
+            if(repeat && own.Count<Timing.MaxKeys && p.Plan.End<Timing.MaxEnd)
+                list=own.Append((p.Plan.End,own[0].Frame));
+            var c=Curve(x,list.Select(k=>{
+                var r=sheet.Rect(k.Frame);
+                return (k.Time,((horizontal?r.X:r.Y)+sheet.Inner*.5f)/sheet.Side-.5f);
+            }),2);
+            return repeat?Edit(c,("BvPo",_=>BitConverter.GetBytes(1))):c;
+        }
         v=Edit(v,("Life",x=>Life(x,p)),
             ("UvSt",u=>Edit(u,
                 ("Scl",x=>Edit(x,("X",Scale),("Y",Scale))),
@@ -272,11 +317,26 @@ static class Package
                 ("Pos",x=>Edit(x,("X",a=>Curve(a,[(0,(float)p.Piece.X)])),
                     ("Y",a=>Curve(a,[(0,(float)p.Piece.Height)])),("Z",a=>Curve(a,[(0,pose.Z)])))));
         }
-        var fx=p.Piece.Pose.Fx;
         if(fx!=new Effects()){
             v=Edit(v,("RMT",_=>BitConverter.GetBytes(fx.Blend)),
                 ("Col",c=>Edit(c,("Bri",a=>Curve(a,[(0,fx.Glow)])),("SclA",a=>Curve(a,[(0,fx.Alpha)])))));
-            if(fx.Motion){
+            if(fx.Emitting){
+                int life=fx.EmitLife;
+                int fadeIn=Math.Max(2,life/8), fadeOut=Math.Max(fadeIn+1,life-life/4);
+                float stagger=MathF.Min(.2f,fx.EmitDistance*.1f);
+                v=Edit(v,
+                    ("Life",x=>Edit(x,("Val",_=>BitConverter.GetBytes((float)life)),("ValR",_=>BitConverter.GetBytes(MathF.Round(life*.15f))))),
+                    ("DpOf",_=>BitConverter.GetBytes(0f)),
+                    ("Col",c=>Edit(c,("A",a=>Curve(a,[(0,0f),(fadeIn,1f),(fadeOut,1f),(life,0f)])))),
+                    ("Pos",x=>AppendRandom(Edit(x,("X",a=>Curve(a,[(0,0f)])),
+                        ("Y",a=>Curve(a,[(0,0f),(life,fx.EmitDirection*fx.EmitDistance)])),
+                        ("Z",a=>Curve(a,[(0,0f)]))),("XR",fx.EmitSpread),("YR",stagger),("ZR",fx.EmitSpread))),
+                    ("Scl",x=>AppendRandom(Edit(x,("ACTR",_=>BitConverter.GetBytes(1))),("XR",(float)p.Piece.Size*.15f))));
+                if(fx.Turns!=0){
+                    int period=Math.Clamp((int)MathF.Round(fx.Seconds*30f),2,Timing.MaxEnd-1);
+                    v=Edit(v,("Rot",x=>AppendRandom(Edit(x,("Z",a=>Edit(Curve(a,[(0,0f),(period,MathF.Tau*fx.Turns)]),("BvPo",_=>BitConverter.GetBytes(2))))),("ZR",MathF.PI))));
+                }
+            }else if(fx.Motion){
                 int period=fx.Period(p.Plan.End);
                 byte[] Wave(byte[] a,Func<float,float> sample){
                     int steps=Math.Min(96,period);

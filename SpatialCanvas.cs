@@ -9,25 +9,98 @@ sealed partial class MainWindow
 {
     readonly record struct SpriteFrame(ImTextureID Handle, Vector2 Min, Vector2 Max, uint Tint);
     readonly record struct Tile(float Depth, int Index, Vector2 Min, Vector2 Max);
+    readonly record struct ParticleTile(Surface Plane, SpriteFrame Frame);
     readonly List<Tile> tiles = new(640);
+    readonly List<ParticleTile> shower = new(160);
     readonly Surface[] planes = new Surface[Package.MaxPieces];
     readonly SpriteFrame[] sprites = new SpriteFrame[Package.MaxPieces];
 
     SpriteFrame? CurrentFrame(Layer l)
     {
+        var elapsed = clock.Elapsed.TotalSeconds * 30 - l.Spatial.Fx.Start;
+        return elapsed < 0 ? null : FrameAt(l, elapsed, 1);
+    }
+
+    static SpriteFrame? FrameAt(Layer l, double elapsed, float alphaScale)
+    {
         if (l.Sheet is not { } s || l.Plan is not { } p || l.Textures.Length != s.Parts) return null;
         var fx = l.Spatial.Fx;
-        var elapsed = clock.Elapsed.TotalSeconds * 30 - fx.Start;
-        if (elapsed < 0) return null;
         int time = (int)(elapsed % p.End);
         int frame = p.Keys.Last(k => k.Time <= time).Frame;
         var r = s.Rect(frame);
-        uint tint = ImGui.ColorConvertFloat4ToU32(new(new Vector3(Math.Min(1, fx.Glow * l.Brightness / l.Baked)), fx.Alpha));
+        uint tint = ImGui.ColorConvertFloat4ToU32(new(new Vector3(Math.Min(1, fx.Glow * l.Brightness / l.Baked)), fx.Alpha * alphaScale));
         var middle = new Vector2(r.X + r.Width / 2f, r.Y + r.Height / 2f);
         var half = new Vector2(s.Width, s.Height) * (s.Inner / 2f / Math.Max(s.Width, s.Height));
         if (l.Spatial.FlipX) half.X *= -1;
         if (l.Spatial.FlipY) half.Y *= -1;
         return new(l.Textures[frame / s.PerPart].Handle, (middle - half) / s.Side, (middle + half) / s.Side, tint);
+    }
+
+    static float Hash01(int layer, long id, uint salt)
+    {
+        ulong h = (ulong)id * 0x9E3779B97F4A7C15UL ^ ((ulong)(uint)layer << 32) ^ salt * 0xBF58476D1CE4E5B9UL;
+        h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9UL;
+        h = (h ^ (h >> 27)) * 0x94D049BB133111EBUL;
+        return ((h ^ (h >> 31)) & 0xFFFFFF) / (float)0x1000000;
+    }
+
+    void AddShower(View3D view, int index, Layer l, int emitters)
+    {
+        var fx = l.Spatial.Fx;
+        if (l.Sheet is not { } s || l.Plan is not { } p || l.Textures.Length != s.Parts) return;
+        double elapsed = clock.Elapsed.TotalSeconds * 30 - fx.Start;
+        if (elapsed < 0) return;
+        int interval = fx.EmitInterval, life = fx.EmitLife;
+        int maxLive = Math.Min(48, fx.EmitChildren(emitters));
+        long newest = (long)Math.Floor(elapsed / interval);
+        long oldest = Math.Max(0, newest - maxLive + 1);
+        float stagger = MathF.Min(.2f, fx.EmitDistance * .1f);
+        float spinPeriod = Math.Clamp(fx.Seconds * 30f, 2f, Timing.MaxEnd - 1);
+        for (long k = oldest; k <= newest; k++)
+        {
+            float pLife = Math.Max(4f, life * (1f + (Hash01(index, k, 5) * 2 - 1) * .15f));
+            float age = (float)(elapsed - k * interval);
+            if (age < 0 || age >= pLife) continue;
+            float u = age / pLife;
+            float fade = u < .125f ? u / .125f : u > .75f ? (1f - u) / .25f : 1f;
+            if (fade <= .01f || FrameAt(l, age, fade) is not { } frame) continue;
+            float rx = (Hash01(index, k, 1) * 2 - 1) * fx.EmitSpread;
+            float rz = (Hash01(index, k, 2) * 2 - 1) * fx.EmitSpread;
+            float ry = (Hash01(index, k, 3) * 2 - 1) * stagger;
+            float rScale = 1f + (Hash01(index, k, 4) * 2 - 1) * .15f;
+            var pos = l.Center + new Vector3(rx, ry + fx.EmitDirection * fx.EmitDistance * u, rz);
+            var size = l.Box.Size * rScale;
+            Surface plane;
+            if (l.Spatial.Fixed)
+            {
+                var rot = l.Spatial.Rotation;
+                plane = new(pos, Vector3.TransformNormal(Vector3.UnitX, rot) * (size.X * .5f),
+                    Vector3.TransformNormal(Vector3.UnitY, rot) * (size.Y * .5f), l.Spatial.DoubleSided);
+            }
+            else
+            {
+                var look = view.Ortho > 0 ? view.Back : view.Eye - pos;
+                var right = Vector3.Cross(view.Up, look);
+                right = right.LengthSquared() > 1e-7f ? Vector3.Normalize(right) : view.Right;
+                var up = Vector3.Cross(look, right);
+                up = up.LengthSquared() > 1e-7f ? Vector3.Normalize(up) : view.Up;
+                plane = new(pos, right * (size.X * .5f), up * (size.Y * .5f), true);
+            }
+            if (fx.Turns != 0)
+            {
+                float angle = (Hash01(index, k, 6) * 2 - 1) * MathF.PI + MathF.Tau * fx.Turns * (age / spinPeriod);
+                var spin = Matrix4x4.CreateFromAxisAngle(l.Spatial.Fixed ? Vector3.UnitZ : plane.Normal, angle);
+                plane = plane with
+                {
+                    Right = Vector3.TransformNormal(plane.Right, spin),
+                    Up = Vector3.TransformNormal(plane.Up, spin)
+                };
+            }
+            if (!plane.Visible(view)) continue;
+            int slot = shower.Count;
+            shower.Add(new(plane, frame));
+            tiles.Add(new(view.Depth(pos), ~slot, Vector2.Zero, Vector2.One));
+        }
     }
 
     void DrawSpatialCanvas(float height)
@@ -58,13 +131,18 @@ sealed partial class MainWindow
         if (gesture is { } held && layers.Contains(held.Layer) && ImGui.IsMouseDragging(ImGuiMouseButton.Left))
             Drag3D(view, mouse, held);
 
-        float anchor = (float)Billboard.Anchor(layers.Where(l => !l.Spatial.Fixed).Select(l => (double)l.Height));
+        float anchor = (float)Billboard.Anchor(layers.Where(l => !l.Spatial.Fixed && !l.Spatial.Fx.Emitting).Select(l => (double)l.Height));
         int picked = -1;
         float nearest = float.PositiveInfinity;
         for (int i = 0; i < layers.Count; i++)
         {
             var l = layers[i];
-            planes[i] = AnimatedPlane(view, l, anchor);
+            if (l.Spatial.Fx.Emitting)
+            {
+                float r = Math.Max(.18f, l.Spatial.Fx.EmitSpread);
+                planes[i] = new(l.Center, new(r, 0, 0), new(0, 0, r), true);
+            }
+            else planes[i] = AnimatedPlane(view, l, anchor);
             float depth = planes[i].Pick(view, mouse);
             if (float.IsFinite(depth) && depth <= nearest) { picked = i; nearest = depth; }
         }
@@ -86,8 +164,15 @@ sealed partial class MainWindow
             // Subdivide only in directions with a depth gradient. Small tiles keep perspective accurate
             // with ImGui's affine UV interpolation and allow overlapping layers to cross in depth.
             tiles.Clear();
+            shower.Clear();
+            int emitters = layers.Count(l => l.Spatial.Fx.Emitting);
             for (int i = 0; i < layers.Count; i++)
             {
+                if (layers[i].Spatial.Fx.Emitting)
+                {
+                    AddShower(view, i, layers[i], emitters);
+                    continue;
+                }
                 var p = planes[i];
                 if (!p.Visible(view) || CurrentFrame(layers[i]) is not { } frame) continue;
                 sprites[i] = frame;
@@ -103,7 +188,13 @@ sealed partial class MainWindow
                     }
             }
             tiles.Sort(static (a, b) => a.Depth == b.Depth ? a.Index.CompareTo(b.Index) : b.Depth.CompareTo(a.Depth));
-            foreach (var t in tiles) Patch(view, planes[t.Index], sprites[t.Index], t.Min, t.Max);
+            foreach (var t in tiles)
+                if (t.Index < 0)
+                {
+                    var pt = shower[~t.Index];
+                    Patch(view, pt.Plane, pt.Frame, t.Min, t.Max);
+                }
+                else Patch(view, planes[t.Index], sprites[t.Index], t.Min, t.Max);
             for (int i = 0; i < layers.Count; i++)
             {
                 var p = planes[i];
@@ -112,16 +203,23 @@ sealed partial class MainWindow
                 var a = p.At(0, 0); var b = p.At(1, 0); var c = p.At(1, 1); var d = p.At(0, 1);
                 Line(view, a, b, color, ui); Line(view, b, c, color, ui);
                 Line(view, c, d, color, ui); Line(view, d, a, color, ui);
+                if (layers[i].Spatial.Fx.Emitting)
+                {
+                    var fx = layers[i].Spatial.Fx;
+                    var tip = p.Center + Vector3.UnitY * (fx.EmitDirection * Math.Min(.6f, fx.EmitDistance * .35f));
+                    Line(view, p.Center, tip, color, 1.8f * ui);
+                }
                 if (view.Depth(a) > View3D.Near && layers.Count > 1) draw.AddText(view.Project(a) + new Vector2(4, 2) * ui, color, $"{i + 1}");
             }
 
             int handle = NoHandle;
-            if (Chosen is { Spatial.Fixed: true } current)
+            if (Chosen is { } current && (current.Spatial.Fixed || current.Spatial.Fx.Emitting))
             {
                 var feet = current.Center with { Y = 0 };
                 Line(view, feet, current.Center, 0x80989288, ui);
                 if (view.Depth(feet) >= View3D.Near) draw.AddCircleFilled(view.Project(feet), 3 * ui, 0xAFBCB3A8);
-                if (!boxMode) handle = Handles(view, selectedTool == Tool.Move ? current.Center : Pivot(current), mouse, ui, hover, area.Y);
+                var tool = !current.Spatial.Fixed && selectedTool == Tool.Rotate ? Tool.Move : selectedTool;
+                if (!boxMode) handle = Handles(view, tool == Tool.Move ? current.Center : Pivot(current), mouse, ui, hover, area.Y, tool);
             }
             if (hover && ImGui.IsMouseClicked(ImGuiMouseButton.Left) && (boxMode || picked < 0 && handle == NoHandle))
             {
@@ -131,10 +229,11 @@ sealed partial class MainWindow
             else if (hover && ImGui.IsMouseClicked(ImGuiMouseButton.Left))
             {
                 if (handle == NoHandle && picked >= 0 && !PickLayer(picked, true)) picked = -1;
-                if ((handle != NoHandle || picked >= 0) && Chosen is { Spatial.Fixed: true } l)
+                if ((handle != NoHandle || picked >= 0) && Chosen is { } l && (l.Spatial.Fixed || l.Spatial.Fx.Emitting))
                 {
                     bool free = handle < 0 || handle == FreeMove;
-                    gesture = new(l, free ? FreeMove : handle, free ? Tool.Move : selectedTool, mouse, l.Center, l.Size, l.Spatial, Pivot(l), free ? Vector3.Zero : Axis(handle), group.ToDictionary(item => item, State));
+                    var tool = !l.Spatial.Fixed && selectedTool == Tool.Rotate ? Tool.Move : selectedTool;
+                    gesture = new(l, free ? FreeMove : handle, free ? Tool.Move : tool, mouse, l.Center, l.Size, l.Spatial, Pivot(l), free ? Vector3.Zero : Axis(handle), group.ToDictionary(item => item, State));
                 }
             }
             if (boxStart != null) BoxSelect(mouse, (i,a,b) => planes[i].InsideBox(view,a,b));
@@ -215,7 +314,7 @@ sealed partial class MainWindow
         }
     }
 
-    int Handles(View3D view, Vector3 center, Vector2 mouse, float ui, bool hovered, float height)
+    int Handles(View3D view, Vector3 center, Vector2 mouse, float ui, bool hovered, float height, Tool tool)
     {
         var draw = ImGui.GetWindowDrawList();
         float depth = view.Depth(center);
@@ -231,7 +330,7 @@ sealed partial class MainWindow
             hot = axis;
         }
         uint Color(int i, uint normal) => (gesture?.Axis ?? hot) == i ? Highlight : normal;
-        if (selectedTool == Tool.Rotate)
+        if (tool == Tool.Rotate)
         {
             const int segments = 64;
             for (int k = 0; k < 3; k++)
@@ -253,7 +352,7 @@ sealed partial class MainWindow
                 }
             }
         }
-        else if (selectedTool == Tool.Scale)
+        else if (tool == Tool.Scale)
         {
             Test(0, Math.Abs(Vector2.Distance(mouse, c) - radius));
             draw.AddCircle(c, radius, Color(0, 0xFFEABBF7), 64, 2.6f * ui);

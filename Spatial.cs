@@ -195,6 +195,7 @@ readonly record struct TransformState(Vector3 Center, float Size, Placement Pose
         var offset = (Center - start.Center) * ratio;
         var pose = Pose;
         bool local = Pose.Fixed && start.Pose.Fixed && end.Pose.Fixed;
+        bool has3d = (Pose.Fixed || Pose.Fx.Emitting) && (start.Pose.Fixed || start.Pose.Fx.Emitting) && (end.Pose.Fixed || end.Pose.Fx.Emitting);
         if (local && start.Pose.Angles != end.Pose.Angles)
         {
             var turn = Matrix4x4.Transpose(start.Pose.Rotation) * end.Pose.Rotation;
@@ -202,7 +203,7 @@ readonly record struct TransformState(Vector3 Center, float Size, Placement Pose
             pose = pose.FromRotation(Pose.Rotation * turn);
         }
         var next = end.Center + offset;
-        if (!local) next.Z = Center.Z;
+        if (!has3d) next.Z = Center.Z;
         return new(next, Math.Clamp(Size * ratio, .1f, 3), pose with
         {
             Width = Math.Clamp(stretch.X, .1f, 5),

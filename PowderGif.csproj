@@ -1,6 +1,6 @@
 <Project Sdk="Dalamud.NET.Sdk/15.0.0">
   <PropertyGroup>
-    <Version>2.1.0</Version>
+    <Version>2.1.1</Version>
     <AssemblyName>PowderGif</AssemblyName>
     <RootNamespace>PowderGif</RootNamespace>
     <!-- 只为引用 System.Drawing，运行时由卫月自带 -->

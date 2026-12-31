@@ -31,11 +31,49 @@ public sealed record Effects
     public float Seconds { get; init; } = 4;
     public float Delay { get; init; }
     public string Bone { get; init; } = "";
-    internal bool Motion => Bob != 0 || Pulse != 0 || Turns != 0 || Orbit != 0;
+    /// 0 = 关闭，1 = 向下飘落，2 = 向上飘散
+    public int EmitMode { get; init; }
+    public float EmitRate { get; init; } = 4;
+    public float EmitSpread { get; init; } = 1.2f;
+    public float EmitSpeed { get; init; } = .8f;
+    public float EmitDistance { get; init; } = 2.2f;
+    public bool EmitTrail { get; init; } = true;
+
+    internal static int BindPointId(string? bone) => bone switch
+    {
+        null or "" => 0,
+        "j_kao" => 1,
+        "j_ude_a_r" => 6,
+        "j_ude_a_l" => 7,
+        "j_sebo_c" => 28,
+        "n_root" => 29,
+        "j_kosi" => 31,
+        "j_te_r" => 32,
+        "j_te_l" => 33,
+        "j_asi_d_r" => 34,
+        "j_asi_d_l" => 35,
+        "n_buki_r" => 77,
+        "n_buki_l" => 78,
+        _ when int.TryParse(bone, out int id) && id is >= 0 and <= 255 => id,
+        _ => -1,
+    };
+    internal int BindId => BindPointId(Bone);
+    internal bool Emitting => EmitMode is 1 or 2;
+    internal float EmitDirection => EmitMode == 2 ? 1f : -1f;
+    internal int EmitInterval => Math.Clamp((int)MathF.Round(30f / EmitRate), 2, 60);
+    internal int EmitLife => Math.Clamp((int)MathF.Round(EmitDistance / EmitSpeed * 30f), 10, 1800);
+    internal int EmitChildren(int emitterCount)
+    {
+        int budget = Math.Max(4, 96 / Math.Max(1, emitterCount));
+        int needed = (int)MathF.Ceiling((float)EmitLife / EmitInterval) + 2;
+        return Math.Clamp(needed, 4, budget);
+    }
+    internal bool Motion => !Emitting && (Bob != 0 || Pulse != 0 || Turns != 0 || Orbit != 0);
     internal bool Valid => Alpha is >= 0 and <= 1 && Glow is >= 0 and <= 8 && Blend is 0 or 1 or 2 or 4
         && Bob is >= 0 and <= 3 && Pulse is >= 0 and <= .95f && Math.Abs((long)Turns) <= 3 && Math.Abs((long)Orbit) <= 3
-        && Seconds is >= .25f and <= 60 && Delay is >= 0 and <= 60 && Bone is { Length: <= 31 }
-        && Bone.All(c => char.IsAsciiLetterOrDigit(c) || c == '_');
+        && Seconds is >= .25f and <= 60 && Delay is >= 0 and <= 60 && Bone != null && BindId >= 0
+        && EmitMode is 0 or 1 or 2 && EmitRate is >= .5f and <= 15 && EmitSpread is >= 0 and <= 4
+        && EmitSpeed is >= .15f and <= 4 && EmitDistance is >= .3f and <= 6;
     internal int Start => (int)MathF.Round(Delay * 30);
     internal Timing Plan(Timing plan)
     {
